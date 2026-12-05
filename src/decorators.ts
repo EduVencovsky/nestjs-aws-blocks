@@ -12,6 +12,22 @@ export interface RpcMethodMetadata {
 }
 type AnyMethod = (...args: never[]) => unknown;
 
+/**
+ * Names that would make the RPC client look like a promise or shadow object protocol members.
+ * Every own property of Object.prototype is included.
+ */
+const RESERVED_RPC_NAMES: ReadonlySet<string> = new Set([
+    'then',
+    'prototype',
+    'toJSON',
+    ...Object.getOwnPropertyNames(Object.prototype),
+]);
+
+/** True when an RPC method name cannot be exposed (see RESERVED_RPC_NAMES). */
+export function isReservedRpcName(name: string): boolean {
+    return RESERVED_RPC_NAMES.has(name);
+}
+
 /** Marks a controller method for exposure in an AWS Blocks ApiNamespace. */
 export function RpcMethod(): MethodDecorator;
 export function RpcMethod(name: string): MethodDecorator;
@@ -37,6 +53,8 @@ export function RpcMethod(input?: string | RpcMethodOptions): MethodDecorator {
         }
         const name = typeof input === 'string' ? input : (input?.name ?? propertyKey);
         if (!name.trim()) throw new TypeError('An RPC method name cannot be empty.');
+        if (isReservedRpcName(name))
+            throw new TypeError(`RPC method name "${name}" is reserved and cannot be exposed.`);
         Reflect.defineMetadata(RPC_METHOD_METADATA, { name } satisfies RpcMethodMetadata, descriptor.value);
     };
 }

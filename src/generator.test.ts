@@ -44,7 +44,7 @@ describe('RPC manifest generator', () => {
             );
             await writeFile(
                 join(dir, 'src', 'feature', 'feature.controller.ts'),
-                "import { Controller } from '@nestjs/common'; import { RpcMethod } from 'nestjs-aws-blocks'; import { BaseController } from './base.controller.js'; @Controller() export class FeatureController extends BaseController { @RpcMethod('__proto__') feature(): string { return 'feature'; } }\n",
+                "import { Controller } from '@nestjs/common'; import { RpcMethod } from 'nestjs-aws-blocks'; import { BaseController } from './base.controller.js'; @Controller() export class FeatureController extends BaseController { @RpcMethod('featureRpc') feature(): string { return 'feature'; } }\n",
             );
             await writeFile(
                 join(dir, 'src', 'shared.controller.ts'),
@@ -63,14 +63,14 @@ describe('RPC manifest generator', () => {
                 },
                 dir,
             );
-            assert.deepEqual(result.methods, ['__proto__', 'inherited', 'shared']);
+            assert.deepEqual(result.methods, ['featureRpc', 'inherited', 'shared']);
             const generated = await readFile(result.output, 'utf8');
             assert.equal((generated.match(/resolveController:/g) ?? []).length, 3);
             assert.match(
                 generated,
                 /\["inherited"\]: \{ resolveController: \(\) => import\("\.\.\/feature\/feature\.controller\.js"\)\.then\(\(module\) => module\.FeatureController\)/,
             );
-            assert.match(generated, /\["__proto__"\]: \{ resolveController:/);
+            assert.match(generated, /\["featureRpc"\]: \{ resolveController:/);
             await writeFile(
                 join(dir, 'src', 'app.module.ts'),
                 "import { Module, forwardRef } from '@nestjs/common'; import { FeatureModule } from './feature/feature.module.js'; @Module({ imports: [forwardRef(() => { if (process.env.FEATURE) return FeatureModule; return FeatureModule; })] }) export class AppModule {}\n",
@@ -85,6 +85,49 @@ describe('RPC manifest generator', () => {
                     dir,
                 ),
                 /Cannot resolve imports entry "forwardRef/,
+            );
+        } finally {
+            await rm(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('rejects reserved RPC names with the source location', async () => {
+        const dir = await mkdtemp(join(tmpdir(), 'nestjs-aws-blocks-reserved-'));
+        try {
+            await mkdir(join(dir, 'src'), { recursive: true });
+            await symlink(join(process.cwd(), 'node_modules'), join(dir, 'node_modules'), 'dir');
+            await writeFile(
+                join(dir, 'tsconfig.json'),
+                JSON.stringify({
+                    compilerOptions: {
+                        target: 'ES2022',
+                        module: 'NodeNext',
+                        moduleResolution: 'NodeNext',
+                        experimentalDecorators: true,
+                        emitDecoratorMetadata: true,
+                        skipLibCheck: true,
+                    },
+                    include: ['src/**/*.ts'],
+                }),
+            );
+            await writeFile(
+                join(dir, 'src', 'app.module.ts'),
+                "import { Module } from '@nestjs/common'; import { ReservedController } from './reserved.controller.js'; @Module({ controllers: [ReservedController] }) export class AppModule {}\n",
+            );
+            await writeFile(
+                join(dir, 'src', 'reserved.controller.ts'),
+                "import { Controller } from '@nestjs/common';\nimport { RpcMethod } from 'nestjs-aws-blocks';\n@Controller() export class ReservedController {\n    @RpcMethod('then') run(): string { return 'x'; }\n}\n",
+            );
+            await assert.rejects(
+                generate(
+                    {
+                        rootModule: './src/app.module.ts#AppModule',
+                        tsconfig: './tsconfig.json',
+                        output: './src/generated/nest-blocks.ts',
+                    },
+                    dir,
+                ),
+                /RPC method name "then" is reserved .*src[\\/]reserved\.controller\.ts:4/,
             );
         } finally {
             await rm(dir, { recursive: true, force: true });

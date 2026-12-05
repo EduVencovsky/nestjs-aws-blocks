@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 import type { NestBlocksConfig } from './config.js';
+import { isReservedRpcName } from './decorators.js';
 
 interface FoundMethod {
     name: string;
@@ -498,6 +499,10 @@ export async function generate(
                 if (!name.trim())
                     throw new Error(
                         `RPC method name cannot be empty: ${controller.name?.text}.${methodName} at ${signature}.`,
+                    );
+                if (isReservedRpcName(name))
+                    throw new Error(
+                        `RPC method name "${name}" is reserved and cannot be exposed: ${controller.name?.text}.${methodName} at ${signature}.`,
                     );
                 if (
                     member.modifiers?.some((modifier) =>

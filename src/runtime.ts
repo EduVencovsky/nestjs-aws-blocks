@@ -12,7 +12,7 @@ import type {
 } from '@nestjs/common';
 import { defer, from, isObservable, lastValueFrom, of } from 'rxjs';
 import { switchMap } from 'rxjs/operators';
-import { getRpcContextParameters, getRpcMethodMetadata } from './decorators.js';
+import { getRpcContextParameters, getRpcMethodMetadata, isReservedRpcName } from './decorators.js';
 import { getApplicationConfig } from './nest-compat.js';
 import { BLOCKS_RPC_CONTEXT, type BlocksContext, type RpcManifest } from './types.js';
 
@@ -126,6 +126,9 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
             )
         ) {
             throw new TypeError(`Invalid RPC manifest entry "${name}": argument metadata is inconsistent.`);
+        }
+        if (isReservedRpcName(name)) {
+            throw new TypeError(`Invalid RPC manifest entry "${name}": RPC method name is reserved.`);
         }
         if (
             typeof descriptor.methodName !== 'string' ||

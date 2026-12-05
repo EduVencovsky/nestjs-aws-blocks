@@ -451,6 +451,75 @@ describe('AWS Blocks handler adapter', () => {
         }, /lifecycle hook "onModuleInit" cannot be exposed/);
     });
 
+    it('rejects reserved RPC names at decoration time', () => {
+        for (const name of ['then', 'constructor', '__proto__', 'toString', 'toJSON', 'prototype']) {
+            assert.throws(
+                () => {
+                    class ReservedController {
+                        @RpcMethod(name)
+                        run(): string {
+                            return name;
+                        }
+                    }
+                    return ReservedController;
+                },
+                new RegExp(`RPC method name "${name}" is reserved`),
+            );
+        }
+    });
+
+    it('returns a client object that is not thenable and rejects reserved names in the manifest', async () => {
+        @Controller()
+        class PlainRpcController {
+            @RpcMethod()
+            plain(): string {
+                return 'plain';
+            }
+        }
+        @Module({ controllers: [PlainRpcController] })
+        class PlainRpcModule {}
+        const plainManifest = defineRpcManifest<{ plain: () => string }>({
+            version: 1,
+            methods: {
+                plain: {
+                    resolveController: async () => PlainRpcController,
+                    methodName: 'plain',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+            },
+        });
+        const handler = createNestHandlers({ manifest: plainManifest, module: () => PlainRpcModule });
+        const client = handler(context);
+        assert.equal((client as unknown as { then?: unknown }).then, undefined);
+        assert.equal(await Promise.resolve(client), client);
+        assert.equal(await client.plain(), 'plain');
+        await handler.close();
+
+        const reservedManifest = {
+            version: 1,
+            methods: Object.fromEntries([
+                [
+                    'then',
+                    {
+                        resolveController: async () => PlainRpcController,
+                        methodName: 'plain',
+                        parameterCount: 0,
+                        requiredArguments: 0,
+                    },
+                ],
+            ]),
+        };
+        assert.throws(
+            () =>
+                createNestHandlers<{ plain: () => string }>({
+                    manifest: reservedManifest as never,
+                    module: () => PlainRpcModule,
+                }),
+            /entry "then": RPC method name is reserved/,
+        );
+    });
+
     it('rejects runtime-only decorated methods and invalid manifest schemas', async () => {
         const drifted = createNestHandlers({ manifest, module: () => DynamicDriftModule });
         await assert.rejects(
