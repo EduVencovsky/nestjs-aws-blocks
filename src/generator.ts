@@ -382,6 +382,13 @@ export interface GenerationResult {
     output: string;
     changed: boolean;
     methods: readonly string[];
+    /** The TypeScript program built for this run; pass it back as `oldProgram` to reuse structure. */
+    program: ts.Program;
+}
+
+export interface GenerationOptions {
+    /** Program from a previous run, handed to `ts.createProgram` so TypeScript can reuse its structure. */
+    oldProgram?: ts.Program;
 }
 
 /** Statically discovers controllers and writes a typed, deterministic runtime manifest. */
@@ -389,12 +396,18 @@ export async function generate(
     config: NestBlocksConfig,
     cwd = process.cwd(),
     check = false,
+    options: GenerationOptions = {},
 ): Promise<GenerationResult> {
     const configPath = resolve(cwd, config.tsconfig ?? 'tsconfig.json');
     const configFile = ts.readConfigFile(configPath, ts.sys.readFile);
     if (configFile.error) throw new Error(ts.flattenDiagnosticMessageText(configFile.error.messageText, '\n'));
     const parsed = ts.parseJsonConfigFileContent(configFile.config, ts.sys, dirname(configPath));
-    const program = ts.createProgram(parsed.fileNames, { ...parsed.options, experimentalDecorators: true });
+    const program = ts.createProgram(
+        parsed.fileNames,
+        { ...parsed.options, experimentalDecorators: true },
+        undefined,
+        options.oldProgram,
+    );
     const checker = program.getTypeChecker();
     const rootRef = config.rootModule.match(/^(.*)#([^#]+)$/);
     if (!rootRef) throw new Error('rootModule must use the form "./src/app.module.ts#AppModule".');
@@ -735,5 +748,5 @@ export async function generate(
         await writeFile(temporary, contents, 'utf8');
         await rename(temporary, outputPath);
     }
-    return { output: outputPath, changed, methods: methods.map(({ name }) => name) };
+    return { output: outputPath, changed, methods: methods.map(({ name }) => name), program };
 }
