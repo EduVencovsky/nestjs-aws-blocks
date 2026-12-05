@@ -15,7 +15,7 @@ flowchart TD
 
 ## Guards and context
 
-Guards execute in global, controller, then method order. A guard may return a boolean, a promise, or an Observable. A false result raises a forbidden error, and a thrown Nest `HttpException` becomes an AWS Blocks `ApiError` with the same status and safe message.
+Guards execute in global, controller, then method order. A guard may return a boolean, a promise, or an Observable. Any truthy result allows the call, as Nest does. A falsy result (`false`, `0`, `null`, `undefined`, `''`) raises a forbidden error, and a thrown Nest `HttpException` becomes an AWS Blocks `ApiError` with the same status and safe message. See [guards](./guards.md).
 
 `ExecutionContext.getType()` returns `'rpc'`; `getClass()` and `getHandler()` identify the controller and method. `switchToRpc().getData()` returns the reconstructed arguments and `getContext()` returns the original `BlocksContext`. Use `getBlocksContext(executionContext)` in guards and interceptors when you need Blocks auth, request headers, or response headers/cookies.
 
