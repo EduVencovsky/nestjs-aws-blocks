@@ -25,6 +25,10 @@ RPC values arrive as JSON. Class DTO validation needs legacy decorators, `emitDe
 
 ## Interceptors and filters
 
-Interceptors receive an observable `CallHandler` and compose in Nest's global, controller, method order. Promise and Observable results are resolved before they return through AWS Blocks. RPC exception filters may return a value to handle an error. A filter that writes to an HTTP response is unsupported because this adapter does not create an HTTP execution host.
+Interceptors receive an observable `CallHandler` and compose in Nest's global, controller, method order. Promise and Observable results are resolved before they return through AWS Blocks. RPC exception filters run in method, controller, then global order, matching Nest's innermost-first order. Only filters whose `@Catch()` types match the exception are considered. The first matching filter decides the outcome: its return value becomes the RPC result, including `undefined`, and later filters do not run. A filter that throws propagates its error. If no filter matches, a Nest `HttpException` becomes an `ApiError` with the same status and a client-safe message, and any other error is rethrown.
+
+Filters extending Nest's `BaseExceptionFilter` are not called. Its `catch()` writes to an HTTP response through an `HttpAdapter`, which this adapter does not have. For those filters the default `HttpException` mapping applies instead. A filter that writes to an HTTP response is unsupported for the same reason.
+
+The pipeline is hand-written in `src/runtime.ts` rather than delegated to Nest's `ExternalContextCreator`. It follows Nest's guard, interceptor, pipe and filter order and semantics as tested in `src/runtime.test.ts`. Other Nest enhancer behaviors that are not tested there are not claimed as supported.
 
 `APP_GUARD`, `APP_PIPE`, `APP_INTERCEPTOR`, and `APP_FILTER` registrations are read from Nest's application config. See [limitations](./limitations.md) for HTTP-only Nest features.

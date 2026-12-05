@@ -478,9 +478,11 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                                 | undefined;
                             if (caughtTypes?.length && !caughtTypes.some((errorType) => exception instanceof errorType))
                                 continue;
+                            // BaseExceptionFilter.catch() needs an HttpAdapter this adapter does not have, so
+                            // it is replaced by the default HttpException mapping below.
+                            if (filter instanceof core.BaseExceptionFilter) break;
                             const handled = filter.catch(exception, executionContext);
-                            const result = isObservable(handled) ? await lastValueFrom(handled) : await handled;
-                            if (result !== undefined) return result;
+                            return isObservable(handled) ? await lastValueFrom(handled) : await handled;
                         }
                         if (exception instanceof common.HttpException) {
                             const status = exception.getStatus();

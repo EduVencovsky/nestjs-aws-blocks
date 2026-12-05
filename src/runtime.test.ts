@@ -12,6 +12,7 @@ import {
     Inject,
     Injectable,
     Module,
+    NotFoundException,
     type NestInterceptor,
     type PipeTransform,
     type Provider,
@@ -21,7 +22,7 @@ import {
     UseInterceptors,
     UsePipes,
 } from '@nestjs/common';
-import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR, APP_PIPE } from '@nestjs/core';
+import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR, APP_PIPE, BaseExceptionFilter } from '@nestjs/core';
 import { of } from 'rxjs';
 import { map } from 'rxjs/operators';
 import { RpcContext, RpcMethod } from './decorators.js';
@@ -680,6 +681,112 @@ describe('AWS Blocks handler adapter', () => {
             ],
             trace,
         );
+    });
+
+    it('lets the first matching exception filter decide the outcome, even when it returns undefined', async () => {
+        const trace: string[] = [];
+        class SilentFailure extends Error {}
+        class OtherFailure extends Error {}
+        @Catch(SilentFailure)
+        @Injectable()
+        class SilentFilter implements ExceptionFilter {
+            catch(): undefined {
+                trace.push('method');
+                return undefined;
+            }
+        }
+        @Catch(SilentFailure)
+        @Injectable()
+        class FollowingFilter implements ExceptionFilter {
+            catch(): string {
+                trace.push('class');
+                return 'following';
+            }
+        }
+        @Controller()
+        @UseFilters(FollowingFilter)
+        class FilterOrderController {
+            @RpcMethod()
+            @UseFilters(SilentFilter)
+            silent(): never {
+                throw new SilentFailure('silent');
+            }
+
+            @RpcMethod()
+            @UseFilters(SilentFilter)
+            other(): never {
+                throw new OtherFailure('other');
+            }
+        }
+        @Module({ controllers: [FilterOrderController], providers: [SilentFilter, FollowingFilter] })
+        class FilterOrderModule {}
+        const filterManifest = defineRpcManifest<{ silent: () => unknown; other: () => unknown }>({
+            version: 1,
+            methods: {
+                silent: {
+                    resolveController: async () => FilterOrderController,
+                    methodName: 'silent',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+                other: {
+                    resolveController: async () => FilterOrderController,
+                    methodName: 'other',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+            },
+        });
+        const filterOrder = createNestHandlers({ manifest: filterManifest, module: () => FilterOrderModule });
+        try {
+            const client = filterOrder(context);
+            assert.equal(await client.silent(), undefined, 'the first matching filter returns the outcome');
+            assert.deepEqual(trace, ['method'], 'later filters must not run after a matching filter');
+            await assert.rejects(
+                client.other() as Promise<unknown>,
+                (error: unknown) => error instanceof OtherFailure && error.message === 'other',
+                'a filter whose @Catch() type does not match must be skipped and the original error rethrown',
+            );
+            assert.deepEqual(trace, ['method'], 'a mismatched @Catch() type must not invoke any filter');
+        } finally {
+            await filterOrder.close();
+        }
+    });
+
+    it('maps HttpException for BaseExceptionFilter subclasses without calling their catch()', async () => {
+        @Injectable()
+        class PlainBaseFilter extends BaseExceptionFilter {}
+        @Controller()
+        class BaseFilterController {
+            @RpcMethod()
+            @UseFilters(PlainBaseFilter)
+            missing(): never {
+                throw new NotFoundException('missing item');
+            }
+        }
+        @Module({ controllers: [BaseFilterController], providers: [PlainBaseFilter] })
+        class BaseFilterModule {}
+        const baseManifest = defineRpcManifest<{ missing: () => unknown }>({
+            version: 1,
+            methods: {
+                missing: {
+                    resolveController: async () => BaseFilterController,
+                    methodName: 'missing',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+            },
+        });
+        const baseFilter = createNestHandlers({ manifest: baseManifest, module: () => BaseFilterModule });
+        try {
+            await assert.rejects(
+                baseFilter(context).missing() as Promise<unknown>,
+                (error: unknown) =>
+                    error instanceof ApiError && error.status === 404 && error.message === 'missing item',
+            );
+        } finally {
+            await baseFilter.close();
+        }
     });
 
     it('allows truthy guard results and rejects falsy ones with 403', async () => {
