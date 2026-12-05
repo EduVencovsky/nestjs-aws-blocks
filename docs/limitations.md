@@ -21,6 +21,10 @@ Overloads, generic methods, rest parameters, explicit `this` parameters, compute
 
 Controllers, and the class guards, pipes, interceptors and filters declared on them, resolve in the module that hosts the controller. Two modules that provide the same class each get their own instance. A controller class registered in several modules is resolved once, in the first host module discovered; the other registrations are ignored. Controllers of dynamic modules cannot be selected by class, so they resolve from the application context. Global `APP_*` enhancers are shared by the whole application, as Nest defines them.
 
+## Shutdown
+
+`close()` waits for RPC calls that are already running, then closes the Nest application. Calls made while `close()` is pending wait for it and then start a new application. An RPC handler that starts another RPC call through the same factory after `close()` has begun waits for that close, so the handler waits for itself. Avoid nested calls to the same factory during shutdown.
+
 ## Execution pipeline
 
 Guards execute before pipes/interceptors and prevent the controller method from running when access is denied. Guards, pipes, and interceptors registered through class, method, and supported global Nest enhancer APIs are handled by the adapter. RPC exception filters can return a value to handle an exception; filters that write to an HTTP response do not apply. Nest `HttpException` values are translated to AWS Blocks `ApiError` with the Nest status and response message.

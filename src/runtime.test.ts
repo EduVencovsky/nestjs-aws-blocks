@@ -19,6 +19,7 @@ import {
     ParseIntPipe,
     NotFoundException,
     type NestInterceptor,
+    type OnModuleDestroy,
     type PipeTransform,
     type Provider,
     type Type,
@@ -1173,6 +1174,105 @@ describe('AWS Blocks handler adapter', () => {
         } finally {
             await argPipes.close();
         }
+    });
+
+    it('resolves each controller once for repeated calls', async () => {
+        let resolverCalls = 0;
+        @Controller()
+        class PrecomputedController {
+            @RpcMethod()
+            ping(): string {
+                return 'pong';
+            }
+        }
+        @Module({ controllers: [PrecomputedController] })
+        class PrecomputedModule {}
+        const precomputedManifest = defineRpcManifest<{ ping: () => string }>({
+            version: 1,
+            methods: {
+                ping: {
+                    resolveController: async () => {
+                        resolverCalls++;
+                        return PrecomputedController;
+                    },
+                    methodName: 'ping',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+            },
+        });
+        const precomputed = createNestHandlers({ manifest: precomputedManifest, module: () => PrecomputedModule });
+        try {
+            const client = precomputed(context);
+            for (let call = 0; call < 5; call++) assert.equal(await client.ping(), 'pong');
+            assert.equal(resolverCalls, 1, 'controller resolution is computed once per application');
+        } finally {
+            await precomputed.close();
+        }
+    });
+
+    it('closes the application only after in-flight calls settle, and starts a fresh one for later calls', async () => {
+        const trace: string[] = [];
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let markStarted!: () => void;
+        const started = new Promise<void>((resolve) => {
+            markStarted = resolve;
+        });
+        @Injectable()
+        class DestroyProbe implements OnModuleDestroy {
+            onModuleDestroy(): void {
+                trace.push('destroy');
+            }
+        }
+        @Controller()
+        class SlowController {
+            @RpcMethod()
+            async slow(): Promise<string> {
+                markStarted();
+                await gate;
+                await new Promise((resolve) => setTimeout(resolve, 20));
+                trace.push('finished');
+                return 'done';
+            }
+        }
+        @Module({ controllers: [SlowController], providers: [DestroyProbe] })
+        class SlowModule {}
+        const slowManifest = defineRpcManifest<{ slow: () => Promise<string> }>({
+            version: 1,
+            methods: {
+                slow: {
+                    resolveController: async () => SlowController,
+                    methodName: 'slow',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+            },
+        });
+        let moduleFactoryCalls = 0;
+        const slow = createNestHandlers({
+            manifest: slowManifest,
+            module: () => {
+                moduleFactoryCalls++;
+                return SlowModule;
+            },
+        });
+        const inFlight = slow(context).slow();
+        await started;
+        const closing = slow.close();
+        release();
+        assert.equal(await inFlight, 'done', 'a call holding the application completes before it is closed');
+        await closing;
+        assert.deepEqual(trace, ['finished', 'destroy']);
+
+        const duringClose = slow.close();
+        const waited = slow(context).slow();
+        await duringClose;
+        assert.equal(await waited, 'done', 'a call made during close waits and then uses a fresh application');
+        assert.equal(moduleFactoryCalls, 2, 'a fresh application is created after close');
+        await slow.close();
     });
 
     it('allows truthy guard results and rejects falsy ones with 403', async () => {
