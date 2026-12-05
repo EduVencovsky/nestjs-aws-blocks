@@ -6,6 +6,18 @@ import { describe, it } from 'node:test';
 import ts from 'typescript';
 import { generate } from './generator.js';
 
+const defaultTsconfig = JSON.stringify({
+    compilerOptions: {
+        target: 'ES2022',
+        module: 'NodeNext',
+        moduleResolution: 'NodeNext',
+        experimentalDecorators: true,
+        emitDecoratorMetadata: true,
+        skipLibCheck: true,
+    },
+    include: ['src/**/*.ts'],
+});
+
 describe('RPC manifest generator', () => {
     it('follows circular shared modules, spreads, re-exports, factories, and inherited RPC methods', async () => {
         const dir = await mkdtemp(join(tmpdir(), 'nestjs-aws-blocks-module-graph-'));
@@ -182,6 +194,68 @@ describe('RPC manifest generator', () => {
             const generated = await readFile(result.output, 'utf8');
             assert.match(generated, /FeatureController/);
             assert.doesNotMatch(generated, /DiscoveryModule|ConfigModule/);
+        } finally {
+            await rm(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('includes controllers from statically analyzable dynamic module literals', async () => {
+        const dir = await mkdtemp(join(tmpdir(), 'nestjs-aws-blocks-dynamic-'));
+        try {
+            await mkdir(join(dir, 'src'), { recursive: true });
+            await symlink(join(process.cwd(), 'node_modules'), join(dir, 'node_modules'), 'dir');
+            await writeFile(join(dir, 'tsconfig.json'), defaultTsconfig);
+            await writeFile(
+                join(dir, 'src', 'app.module.ts'),
+                "import { Module } from '@nestjs/common'; import { DynModule } from './dyn.module.js'; @Module({ imports: [DynModule.register()] }) export class AppModule {}\n",
+            );
+            await writeFile(
+                join(dir, 'src', 'dyn.module.ts'),
+                "import { Module } from '@nestjs/common'; import { DynController } from './dyn.controller.js'; @Module({}) export class DynModule { static register() { return { module: DynModule, controllers: [DynController] }; } }\n",
+            );
+            await writeFile(
+                join(dir, 'src', 'dyn.controller.ts'),
+                "import { Controller } from '@nestjs/common'; import { RpcMethod } from 'nestjs-aws-blocks'; @Controller() export class DynController { @RpcMethod() dynamicRpc(): string { return 'dyn'; } }\n",
+            );
+            const result = await generate(
+                {
+                    rootModule: './src/app.module.ts#AppModule',
+                    tsconfig: './tsconfig.json',
+                    output: './src/generated/nest-blocks.ts',
+                },
+                dir,
+            );
+            assert.deepEqual(result.methods, ['dynamicRpc']);
+        } finally {
+            await rm(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('fails generation with a location when a dynamic module cannot be analyzed', async () => {
+        const dir = await mkdtemp(join(tmpdir(), 'nestjs-aws-blocks-dynamic-'));
+        try {
+            await mkdir(join(dir, 'src'), { recursive: true });
+            await symlink(join(process.cwd(), 'node_modules'), join(dir, 'node_modules'), 'dir');
+            await writeFile(join(dir, 'tsconfig.json'), defaultTsconfig);
+            await writeFile(
+                join(dir, 'src', 'app.module.ts'),
+                "import { Module } from '@nestjs/common';\nimport { DynModule } from './dyn.module.js';\n@Module({ imports: [DynModule.register()] }) export class AppModule {}\n",
+            );
+            await writeFile(
+                join(dir, 'src', 'dyn.module.ts'),
+                "import { Module } from '@nestjs/common'; @Module({}) export class DynModule { static register() { return buildModule(); } }\nfunction buildModule() { return { module: DynModule, controllers: [] }; }\n",
+            );
+            await assert.rejects(
+                generate(
+                    {
+                        rootModule: './src/app.module.ts#AppModule',
+                        tsconfig: './tsconfig.json',
+                        output: './src/generated/nest-blocks.ts',
+                    },
+                    dir,
+                ),
+                /Cannot statically analyze dynamic module DynModule\.register\(\).* src[\\/]app\.module\.ts:3/,
+            );
         } finally {
             await rm(dir, { recursive: true, force: true });
         }

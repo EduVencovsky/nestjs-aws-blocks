@@ -264,13 +264,6 @@ function unwrapForwardRef(checker: ts.TypeChecker, expression: ts.Expression): t
     return unwrapExpression(body.statements[0].expression);
 }
 
-function getModuleClass(checker: ts.TypeChecker, input: ts.Expression): ts.ClassDeclaration | undefined {
-    const expression = unwrapForwardRef(checker, input);
-    return ts.isCallExpression(expression)
-        ? resolveClass(checker, expression.expression)
-        : resolveClass(checker, expression);
-}
-
 function getBaseClass(checker: ts.TypeChecker, declaration: ts.ClassDeclaration): ts.ClassDeclaration | undefined {
     const clause = declaration.heritageClauses?.find((heritage) => heritage.token === ts.SyntaxKind.ExtendsKeyword);
     const base = clause?.types[0]?.expression;
@@ -370,6 +363,15 @@ function staticModuleProperties(
     return [...properties.entries()].map(([name, value]) => ({ name, value }));
 }
 
+/** Returns every return statement under a function body, without entering nested functions. */
+function collectReturnStatements(node: ts.Node, found: ts.ReturnStatement[] = []): ts.ReturnStatement[] {
+    if (ts.isReturnStatement(node)) found.push(node);
+    ts.forEachChild(node, (child) => {
+        if (!ts.isFunctionLike(child)) collectReturnStatements(child, found);
+    });
+    return found;
+}
+
 function relativeImport(from: string, to: string): string {
     let path = relative(dirname(from), to)
         .split(sep)
@@ -451,30 +453,89 @@ export async function generate(
                 `Cannot statically analyze @Module() metadata for ${moduleClass.name?.text ?? '<anonymous>'} at ${moduleLocation}; use an object literal or a const object whose properties are statically known.`,
             );
         }
+        visitMetadata(moduleClass, metadata);
+    };
+    /** Visits the imports and controllers of one module metadata object (a @Module() decorator or a dynamic module literal). */
+    const visitMetadata = (owner: ts.ClassDeclaration, metadata: ts.ObjectLiteralExpression): void => {
         for (const { name: key, value } of staticModuleProperties(checker, metadata, cwd)) {
             if (key !== 'imports' && key !== 'controllers') continue;
             if (!isStaticArray(checker, value)) {
                 const position = value.getStart();
-                const moduleSource = moduleClass.getSourceFile();
+                const moduleSource = owner.getSourceFile();
                 const location = `${relative(cwd, moduleSource.fileName)}:${moduleSource.getLineAndCharacterOfPosition(position).line + 1}`;
                 throw new Error(
-                    `Cannot statically analyze ${key} in ${moduleClass.name?.text ?? '<anonymous>'} at ${location}; use a literal array or a const array.`,
+                    `Cannot statically analyze ${key} in ${owner.name?.text ?? '<anonymous>'} at ${location}; use a literal array or a const array.`,
                 );
             }
             for (const item of staticArray(checker, value)) {
-                const target = key === 'imports' ? getModuleClass(checker, item) : resolveClass(checker, item);
+                if (key === 'imports') {
+                    visitImport(owner, item);
+                    continue;
+                }
+                const target = resolveClass(checker, item);
                 if (!target) {
                     throw new Error(
-                        `Cannot resolve ${key} entry "${item.getText()}" in ${moduleClass.name?.text ?? '<anonymous>'}; use a statically imported class reference.`,
+                        `Cannot resolve ${key} entry "${item.getText()}" in ${owner.name?.text ?? '<anonymous>'}; use a statically imported class reference.`,
                     );
                 }
-                if (key !== 'imports') {
-                    controllers.add(target);
-                } else if (!isExternalClass(target)) {
-                    visitModule(target);
-                }
+                controllers.add(target);
             }
         }
+    };
+    const visitImport = (owner: ts.ClassDeclaration, item: ts.Expression): void => {
+        const expression = unwrapForwardRef(checker, item);
+        if (!ts.isCallExpression(expression)) {
+            const target = resolveClass(checker, expression);
+            if (!target) {
+                throw new Error(
+                    `Cannot resolve imports entry "${item.getText()}" in ${owner.name?.text ?? '<anonymous>'}; use a statically imported class reference.`,
+                );
+            }
+            if (!isExternalClass(target)) visitModule(target);
+            return;
+        }
+        // A call such as DynModule.register() or ConfigModule.forRoot().
+        const moduleClass = resolveClass(checker, expression.expression);
+        if (!moduleClass) {
+            throw new Error(
+                `Cannot resolve imports entry "${item.getText()}" in ${owner.name?.text ?? '<anonymous>'}; use a statically imported class reference.`,
+            );
+        }
+        if (isExternalClass(moduleClass)) return;
+        const dynamicMetadata = dynamicModuleMetadata(expression, moduleClass);
+        visitModule(moduleClass);
+        visitMetadata(moduleClass, dynamicMetadata);
+    };
+    /**
+     * Reads the object literal returned by a project dynamic module method such as `static register()`.
+     * Only a single return statement whose value is an object literal (or a const object) is analyzable.
+     */
+    const dynamicModuleMetadata = (
+        call: ts.CallExpression,
+        moduleClass: ts.ClassDeclaration,
+    ): ts.ObjectLiteralExpression => {
+        const callee = call.expression;
+        const methodName = ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined;
+        let method: ts.MethodDeclaration | undefined;
+        if (methodName !== undefined) {
+            let symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(callee) ? callee.name : callee);
+            if (symbol && (symbol.flags & ts.SymbolFlags.Alias) !== 0) symbol = checker.getAliasedSymbol(symbol);
+            method = symbol?.declarations?.find(
+                (declaration): declaration is ts.MethodDeclaration =>
+                    ts.isMethodDeclaration(declaration) && declaration.body !== undefined,
+            );
+        }
+        const returns = method?.body ? collectReturnStatements(method.body) : [];
+        const returned = returns.length === 1 ? returns[0]?.expression : undefined;
+        const metadata = returned ? staticObject(checker, returned) : undefined;
+        if (!metadata) {
+            const source = call.getSourceFile();
+            const location = `${relative(cwd, source.fileName)}:${source.getLineAndCharacterOfPosition(call.getStart()).line + 1}`;
+            throw new Error(
+                `Cannot statically analyze dynamic module ${moduleClass.name?.text ?? '<anonymous>'}.${methodName ?? '<call>'}() at ${location}; the method must return one object literal with module, controllers and imports.`,
+            );
+        }
+        return metadata;
     };
     visitModule(rootClass);
 
