@@ -84,7 +84,7 @@
     "@changesets/cli": "^3.1.0",
     "@nestjs/common": "^11.1.0",
     "@nestjs/core": "^11.1.0",
-    "@types/node": "^22.0.0",
+    "@types/node": "^26.6.11",
     "aws-cdk-lib": "2.273.0",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.15.1",
