@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { ApiError, ApiNamespace, Scope } from '@aws-blocks/core';
 import {
+    type ArgumentMetadata,
     type CanActivate,
     Controller,
     type ExceptionFilter,
@@ -535,6 +536,55 @@ describe('AWS Blocks handler adapter', () => {
                 }),
             /Unsupported RPC manifest/,
         );
+    });
+
+    it('fails loudly when decorator metadata is missing for a method with parameters', async () => {
+        const seenMetatypes: unknown[] = [];
+        @Injectable()
+        class RecordingPipe implements PipeTransform {
+            transform(value: unknown, metadata: ArgumentMetadata): unknown {
+                seenMetatypes.push(metadata.metatype);
+                return value;
+            }
+        }
+        @Controller()
+        class MetadataController {
+            @RpcMethod()
+            @UsePipes(RecordingPipe)
+            echo(value: string): string {
+                return value;
+            }
+        }
+        @Module({ controllers: [MetadataController], providers: [RecordingPipe] })
+        class MetadataModule {}
+        const metadataManifest = defineRpcManifest<{ echo: (value: string) => string }>({
+            version: 1,
+            methods: {
+                echo: {
+                    resolveController: async () => MetadataController,
+                    methodName: 'echo',
+                    parameterCount: 1,
+                    requiredArguments: 1,
+                },
+            },
+        });
+        const prototype = MetadataController.prototype as object;
+        Reflect.deleteMetadata('design:paramtypes', prototype, 'echo');
+        const missing = createNestHandlers({ manifest: metadataManifest, module: () => MetadataModule });
+        await assert.rejects(
+            missing(context).echo('hi') as unknown as Promise<unknown>,
+            /decorator metadata is missing; compile with emitDecoratorMetadata/,
+        );
+        await missing.close();
+        assert.deepEqual(seenMetatypes, [], 'validation pipes must not run without parameter metadata');
+
+        Reflect.defineMetadata('design:paramtypes', [String, String], prototype, 'echo');
+        const mismatched = createNestHandlers({ manifest: metadataManifest, module: () => MetadataModule });
+        await assert.rejects(
+            mismatched(context).echo('hi') as unknown as Promise<unknown>,
+            /now has 2 parameter\(s\), but the manifest records 1/,
+        );
+        await mismatched.close();
     });
 
     it('uses ApiNamespace handler factory shape and lazily dispatches through Nest DI', async () => {

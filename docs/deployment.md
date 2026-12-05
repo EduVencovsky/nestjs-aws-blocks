@@ -12,4 +12,6 @@ npm run rpc:check
 
 For local development, the fullstack example compiles its Nest application with `tsc` before starting Blocks. This preserves `design:paramtypes` metadata used by Nest dependency injection and DTO validation; a TS runner based on esbuild may erase that metadata.
 
+The adapter reads `design:paramtypes` when it first initializes controllers. If a method with parameters has no such metadata, the first RPC call fails with `decorator metadata is missing` instead of running without validation. Deployment bundlers that drop decorator metadata (such as esbuild in `NodejsFunction`) therefore cannot ship a backend that silently skips DTO validation; use a tsc or SWC build for the backend.
+
 The synthesis integration test uses AWS Blocks' real CDK stack and compares it to a plain `ApiNamespace` stack. It verifies Nest is not bootstrapped during synthesis and the adapter does not add a Lambda or API Gateway. Cloud deployment has not been verified with credentials; deploy through the consuming project's normal AWS Blocks sandbox workflow.

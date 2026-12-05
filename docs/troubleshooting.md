@@ -12,6 +12,10 @@ Confirm the controller is present in the root module's statically declared impor
 
 Compile the Nest application with TypeScript settings that emit decorator metadata. Register each dependency in the owning module and export it if another module needs it. For AWS Blocks resources, provide the original resource object through a Nest provider. Do not use an esbuild-only TypeScript runner if it erases `design:paramtypes`.
 
+## The RPC call fails with "decorator metadata is missing"
+
+The bundler dropped `design:paramtypes` for a method with parameters. Compile the backend with `tsc` or SWC and `emitDecoratorMetadata` enabled. The adapter refuses to run rather than skip DTO validation. A "now has N parameter(s)" error means the compiled method signature differs from the manifest; run `npm run rpc:generate`.
+
 ## DTO validation does not transform or validate input
 
 Use a DTO class with class-validator decorators, enable `emitDecoratorMetadata`, and pass `ValidationPipe` through `@UsePipes()` or `APP_PIPE`. TypeScript interfaces disappear at runtime and cannot be transformed or validated this way.

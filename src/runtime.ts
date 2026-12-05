@@ -214,6 +214,11 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                             token.prototype,
                             descriptor.methodName,
                         ) as unknown;
+                        if (descriptor.parameterCount > 0 && !Array.isArray(designParamTypes)) {
+                            throw new Error(
+                                `RPC manifest mismatch: ${token.name}.${descriptor.methodName} decorator metadata is missing; compile with emitDecoratorMetadata (esbuild drops it; use a tsc/SWC build).`,
+                            );
+                        }
                         if (Array.isArray(designParamTypes) && designParamTypes.length !== descriptor.parameterCount) {
                             throw new Error(
                                 `RPC manifest mismatch: ${token.name}.${descriptor.methodName} now has ${designParamTypes.length} parameter(s), but the manifest records ${descriptor.parameterCount}; regenerate the manifest.`,
