@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import { ApiError, ApiNamespace, Scope } from '@aws-blocks/core';
 import {
     type ArgumentMetadata,
+    type CallHandler,
     type CanActivate,
     Controller,
     type DynamicModule,
@@ -30,8 +31,8 @@ import {
     UsePipes,
 } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR, APP_PIPE, BaseExceptionFilter } from '@nestjs/core';
-import { of } from 'rxjs';
-import { map } from 'rxjs/operators';
+import { of, throwError } from 'rxjs';
+import { catchError, map, tap } from 'rxjs/operators';
 import { PublicRpc, RpcArg, RpcContext, RpcMethod } from './decorators.js';
 import { defineRpcManifest } from './manifest.js';
 import { createNestHandlers } from './runtime.js';
@@ -1421,6 +1422,236 @@ describe('AWS Blocks handler adapter', () => {
             assert.equal(await lax(context).unprotected(), 'unprotected');
         } finally {
             await lax.close();
+        }
+    });
+
+    it('runs guards, interceptors and pipes in Nest order, with filters innermost first', async () => {
+        const order: string[] = [];
+        const tagGuard = (tag: string): CanActivate => ({
+            canActivate: () => {
+                order.push(`guard:${tag}`);
+                return true;
+            },
+        });
+        const tagPipe = (tag: string): PipeTransform => ({
+            transform: (value: unknown) => {
+                order.push(`pipe:${tag}`);
+                return value;
+            },
+        });
+        const tagInterceptor = (tag: string): NestInterceptor => ({
+            intercept: (_context, next) => {
+                order.push(`in:${tag}`);
+                return next.handle().pipe(tap(() => order.push(`out:${tag}`)));
+            },
+        });
+        @Catch(TypeError)
+        class MethodTypeErrorFilter implements ExceptionFilter {
+            catch(): string {
+                order.push('filter:method');
+                return 'method';
+            }
+        }
+        @Catch(Error)
+        class ClassErrorFilter implements ExceptionFilter {
+            catch(): string {
+                order.push('filter:class');
+                return 'class';
+            }
+        }
+        @Catch()
+        class GlobalAnyFilter implements ExceptionFilter {
+            catch(): string {
+                order.push('filter:global');
+                return 'global';
+            }
+        }
+        @Controller()
+        @UseGuards(tagGuard('class'))
+        @UsePipes(tagPipe('class'))
+        @UseInterceptors(tagInterceptor('class'))
+        @UseFilters(ClassErrorFilter)
+        class OrderController {
+            @RpcMethod()
+            @UseGuards(tagGuard('method'))
+            @UsePipes(tagPipe('method'))
+            @UseInterceptors(tagInterceptor('method'))
+            @UseFilters(MethodTypeErrorFilter)
+            run(value: string): string {
+                order.push('handler');
+                return value;
+            }
+            @RpcMethod()
+            fail(): string {
+                throw new RangeError('boom');
+            }
+        }
+        @Module({
+            controllers: [OrderController],
+            providers: [
+                ClassErrorFilter,
+                MethodTypeErrorFilter,
+                GlobalAnyFilter,
+                { provide: APP_GUARD, useValue: tagGuard('global') },
+                { provide: APP_PIPE, useValue: tagPipe('global') },
+                { provide: APP_INTERCEPTOR, useValue: tagInterceptor('global') },
+                { provide: APP_FILTER, useClass: GlobalAnyFilter },
+            ],
+        })
+        class OrderModule {}
+        const orderManifest = defineRpcManifest<{ run: (value: string) => string; fail: () => string }>({
+            version: 1,
+            methods: {
+                run: {
+                    resolveController: async () => OrderController,
+                    methodName: 'run',
+                    parameterCount: 1,
+                    requiredArguments: 1,
+                },
+                fail: {
+                    resolveController: async () => OrderController,
+                    methodName: 'fail',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+            },
+        });
+        const ordered = createNestHandlers({ manifest: orderManifest, module: () => OrderModule });
+        try {
+            assert.equal(await ordered(context).run('value'), 'value');
+            assert.deepEqual(order, [
+                'guard:global',
+                'guard:class',
+                'guard:method',
+                'in:global',
+                'in:class',
+                'in:method',
+                'pipe:global',
+                'pipe:class',
+                'pipe:method',
+                'handler',
+                'out:method',
+                'out:class',
+                'out:global',
+            ]);
+            order.length = 0;
+            // The method filter does not match a RangeError, so the class filter handles it and the global
+            // filter never runs.
+            assert.equal(await ordered(context).fail(), 'class');
+            assert.deepEqual(order, ['guard:global', 'guard:class', 'in:global', 'in:class', 'filter:class']);
+        } finally {
+            await ordered.close();
+        }
+    });
+
+    it('lets interceptors observe and rethrow handler errors, or recover from them', async () => {
+        const seen: string[] = [];
+        class BoomError extends Error {}
+        @Injectable()
+        class RethrowInterceptor implements NestInterceptor {
+            intercept(_context: ExecutionContext, next: CallHandler) {
+                return next.handle().pipe(
+                    catchError((error: unknown) => {
+                        seen.push((error as Error).message);
+                        return throwError(() => error);
+                    }),
+                );
+            }
+        }
+        @Injectable()
+        class RecoverInterceptor implements NestInterceptor {
+            intercept(_context: ExecutionContext, next: CallHandler) {
+                return next.handle().pipe(catchError(() => of('recovered')));
+            }
+        }
+        @Controller()
+        class FailingController {
+            @RpcMethod()
+            @UseInterceptors(RethrowInterceptor)
+            rethrow(): string {
+                throw new BoomError('handler failed');
+            }
+            @RpcMethod()
+            @UseInterceptors(RecoverInterceptor)
+            recover(): string {
+                throw new BoomError('recoverable');
+            }
+        }
+        @Module({ controllers: [FailingController], providers: [RethrowInterceptor, RecoverInterceptor] })
+        class FailingModule {}
+        const failingManifest = defineRpcManifest<{ rethrow: () => string; recover: () => string }>({
+            version: 1,
+            methods: {
+                rethrow: {
+                    resolveController: async () => FailingController,
+                    methodName: 'rethrow',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+                recover: {
+                    resolveController: async () => FailingController,
+                    methodName: 'recover',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+            },
+        });
+        const failing = createNestHandlers({ manifest: failingManifest, module: () => FailingModule });
+        try {
+            await assert.rejects(
+                failing(context).rethrow() as unknown as Promise<unknown>,
+                (error: unknown) => error instanceof BoomError && error.message === 'handler failed',
+            );
+            assert.deepEqual(seen, ['handler failed']);
+            assert.equal(await failing(context).recover(), 'recovered');
+        } finally {
+            await failing.close();
+        }
+    });
+
+    it('recovers after a failed initialization and then reuses the application it built', async () => {
+        @Controller()
+        class RecoveryController {
+            @RpcMethod()
+            ping(): string {
+                return 'pong';
+            }
+        }
+        @Module({ controllers: [RecoveryController] })
+        class RecoveryModule {}
+        const recoveryManifest = defineRpcManifest<{ ping: () => string }>({
+            version: 1,
+            methods: {
+                ping: {
+                    resolveController: async () => RecoveryController,
+                    methodName: 'ping',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+            },
+        });
+        let attempts = 0;
+        let healthy = false;
+        const recovering = createNestHandlers({
+            manifest: recoveryManifest,
+            module: () => {
+                attempts++;
+                if (!healthy) throw new Error('database unavailable');
+                return RecoveryModule;
+            },
+        });
+        try {
+            await assert.rejects(recovering(context).ping() as unknown as Promise<unknown>, /Failed to initialize/);
+            healthy = true;
+            assert.equal(await recovering(context).ping(), 'pong');
+            assert.equal(await recovering(context).ping(), 'pong');
+            assert.equal(
+                attempts,
+                2,
+                'the successful application is cached, so the module factory is not called again',
+            );
+        } finally {
+            await recovering.close();
         }
     });
 

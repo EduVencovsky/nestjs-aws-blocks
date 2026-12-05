@@ -76,4 +76,61 @@ describe('AWS Blocks CDK synthesis', () => {
                 .__NEST_BLOCKS_BOOT_COUNT__;
         }
     });
+
+    it('synthesizes the namespace with a non-empty RPC manifest without resolving controllers', async () => {
+        const directory = await mkdtemp(join(process.cwd(), '.cdk-fixture-'));
+        const backendPath = join(directory, 'backend.mjs');
+        const handlerPath = join(directory, 'handler.mjs');
+        const controllerPath = join(directory, 'reports.controller.mjs');
+        const counters = globalThis as typeof globalThis & {
+            __NEST_BLOCKS_BOOT_COUNT__?: number;
+            __NEST_BLOCKS_RESOLVE_COUNT__?: number;
+        };
+        try {
+            await writeFile(handlerPath, 'export const handler = async () => ({ statusCode: 200, body: "{}" });\n');
+            await writeFile(
+                controllerPath,
+                'export class ReportsController { listReports() { return []; } getReport(id) { return id; } }\n',
+            );
+            // The manifest has the shape of generated output: one entry per RPC method, with a lazy controller
+            // resolver and the argument metadata the runtime validates when it starts.
+            await writeFile(
+                backendPath,
+                [
+                    "import { ApiNamespace, DistributedTable, Scope } from '@aws-blocks/blocks';",
+                    "import { createNestHandlers } from 'nestjs-aws-blocks';",
+                    "import { z } from 'zod';",
+                    'globalThis.__NEST_BLOCKS_BOOT_COUNT__ = 0;',
+                    'globalThis.__NEST_BLOCKS_RESOLVE_COUNT__ = 0;',
+                    "const scope = new Scope('synth-generated');",
+                    "new DistributedTable(scope, 'records', { schema: z.object({ id: z.string() }), key: { partitionKey: 'id' } });",
+                    'const resolveController = async () => {',
+                    '  globalThis.__NEST_BLOCKS_RESOLVE_COUNT__++;',
+                    "  return (await import('./reports.controller.mjs')).ReportsController;",
+                    '};',
+                    'const manifest = { version: 1, methods: {',
+                    "  listReports: { resolveController, methodName: 'listReports', contextParameters: [], parameterCount: 0, requiredArguments: 0 },",
+                    "  getReport: { resolveController, methodName: 'getReport', contextParameters: [], parameterCount: 1, requiredArguments: 1 },",
+                    '} };',
+                    "export const api = new ApiNamespace(scope, 'api', createNestHandlers({ manifest, module: () => { globalThis.__NEST_BLOCKS_BOOT_COUNT__++; throw new Error('must not bootstrap during synthesis'); } }));",
+                    '',
+                ].join('\n'),
+            );
+            const app = new App();
+            const stack = await BlocksStack.create(app, 'NestBlocksGeneratedSynthesis', {
+                backendHandlerPath: handlerPath,
+                backendCDKPath: backendPath,
+                defaults: BlocksPresets.production,
+            });
+            assert.equal(counters.__NEST_BLOCKS_BOOT_COUNT__, 0, 'synthesis must not initialize Nest');
+            assert.equal(counters.__NEST_BLOCKS_RESOLVE_COUNT__, 0, 'synthesis must not resolve controllers');
+            const template = Template.fromStack(stack);
+            template.resourceCountIs('AWS::ApiGateway::RestApi', 1);
+            template.resourceCountIs('AWS::Lambda::Function', 3);
+        } finally {
+            await rm(directory, { recursive: true, force: true });
+            delete counters.__NEST_BLOCKS_BOOT_COUNT__;
+            delete counters.__NEST_BLOCKS_RESOLVE_COUNT__;
+        }
+    });
 });

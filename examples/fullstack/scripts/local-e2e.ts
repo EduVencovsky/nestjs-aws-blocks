@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { build } from 'esbuild';
 import { createServer } from 'node:net';
 import { resolve } from 'node:path';
 
@@ -47,9 +48,21 @@ try {
         checkReady();
     });
 
-    const browserClient = await readFile(resolve('aws-blocks/client.js'), 'utf8');
-    for (const serverOnlyImport of ['@nestjs/', 'nestjs-aws-blocks', 'aws-sdk', 'aws-cdk-lib']) {
-        assert.ok(!browserClient.includes(serverOnlyImport), `Browser client contains server-only import: ${serverOnlyImport}`);
+    // Bundle the browser client the way a frontend build would, then check the modules that were included.
+    const browserBundle = await build({
+        entryPoints: [resolve('aws-blocks/client.js')],
+        bundle: true,
+        write: false,
+        metafile: true,
+        platform: 'browser',
+        format: 'esm',
+        logLevel: 'silent',
+    });
+    const bundledInputs = Object.keys(browserBundle.metafile.inputs);
+    assert.ok(bundledInputs.length > 0, 'The browser bundle contains no modules.');
+    for (const serverOnlyPackage of ['@nestjs/', 'reflect-metadata/', 'nestjs-aws-blocks/', 'aws-sdk/', 'aws-cdk-lib/']) {
+        const included = bundledInputs.find((input) => input.includes(`node_modules/${serverOnlyPackage}`));
+        assert.equal(included, undefined, `Browser bundle includes server-only package: ${serverOnlyPackage}`);
     }
 
     const response = await fetch(`http://127.0.0.1:${port}/aws-blocks/api`, {
@@ -60,6 +73,21 @@ try {
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { jsonrpc: '2.0', result: [], id: 1 });
     process.stdout.write('AWS Blocks local JSON-RPC dispatched api.listArticles through Nest successfully.\n');
+
+    // listReports is guarded by the real AuthCognito guard. Without a session cookie the call must fail.
+    const unauthenticated = await fetch(`http://127.0.0.1:${port}/aws-blocks/api`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'api.listReports', params: [], id: 2 }),
+    });
+    const unauthenticatedBody = (await unauthenticated.json()) as {
+        result?: unknown;
+        error?: { code?: unknown; message?: unknown };
+    };
+    assert.equal(unauthenticatedBody.result, undefined, 'An unauthenticated call to a guarded method returned a result.');
+    assert.equal(unauthenticatedBody.error?.code, 401, 'The guard must reject an unauthenticated call with 401.');
+    assert.equal(unauthenticatedBody.error?.message, 'Authentication required');
+    process.stdout.write('AWS Blocks local JSON-RPC rejected an unauthenticated api.listReports call.\n');
 } finally {
     child.kill('SIGTERM');
     await once(child, 'exit');

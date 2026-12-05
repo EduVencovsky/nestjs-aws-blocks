@@ -3,12 +3,117 @@ import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const temp = await mkdtemp(path.join(os.tmpdir(), 'nestjs-aws-blocks-consumer-'));
 const packageDir = path.join(temp, 'node_modules', 'nestjs-aws-blocks');
 const tarballs = path.join(temp, 'tarballs');
+
+/**
+ * Generates the manifest and client from a small Nest project in the consumer, then type-checks the output
+ * against the packed declarations. This is the path a real application takes, so it catches drift between the
+ * generator templates and the published types.
+ */
+async function checkGeneratedOutput(temp, packageDir) {
+    const sources = {
+        'src/app/reports.controller.ts': `import { Controller } from '@nestjs/common';
+import type { BlocksContext } from 'nestjs-aws-blocks';
+import { RpcContext, RpcMethod } from 'nestjs-aws-blocks';
+import { of, type Observable } from 'rxjs';
+
+@Controller()
+export class ReportsController {
+    @RpcMethod()
+    listReports(): Observable<string[]> {
+        return of([]);
+    }
+    @RpcMethod()
+    getReport(id: string): Promise<{ id: string; title: string }> {
+        return Promise.resolve({ id, title: 'report' });
+    }
+    @RpcMethod()
+    whoAmI(@RpcContext() context: BlocksContext): string {
+        return context.request.url.href;
+    }
+}
+`,
+        'src/app/app.module.ts': `import { Module } from '@nestjs/common';
+import { ReportsController } from './reports.controller.js';
+
+@Module({ controllers: [ReportsController] })
+export class AppModule {}
+`,
+        'src/aws-blocks/index.ts': `import { ApiNamespace, Scope } from '@aws-blocks/blocks';
+import { createNestHandlers } from 'nestjs-aws-blocks';
+import { type GeneratedRpcClient, rpcManifest } from '../app/generated.js';
+
+const nestApi = new ApiNamespace(
+    new Scope('consumer-generated'),
+    'api',
+    createNestHandlers({
+        manifest: rpcManifest,
+        module: async () => (await import('../app/app.module.js')).AppModule,
+    }),
+);
+
+const asGeneratedClient = <Client,>(client: Client): Client => client;
+export const api = asGeneratedClient<GeneratedRpcClient>(nestApi);
+`,
+        'frontend.ts': `import { api } from './src/aws-blocks/index.js';
+
+const list: Promise<string[]> = api.listReports();
+const report: Promise<{ id: string; title: string }> = api.getReport('r-1');
+const whoAmI: Promise<string> = api.whoAmI();
+void list;
+void report;
+void whoAmI;
+// @ts-expect-error the id argument is a string
+api.getReport(1);
+// @ts-expect-error the required argument is missing
+api.getReport();
+// @ts-expect-error the context parameter is removed from the client contract
+api.whoAmI('extra');
+// @ts-expect-error unknown RPC names are rejected
+api.notARealMethod();
+`,
+    };
+    for (const [file, text] of Object.entries(sources)) {
+        await mkdir(path.dirname(path.join(temp, file)), { recursive: true });
+        await writeFile(path.join(temp, file), text);
+    }
+    await writeFile(
+        path.join(temp, 'tsconfig.generated.json'),
+        JSON.stringify({
+            compilerOptions: {
+                target: 'ES2022',
+                module: 'NodeNext',
+                moduleResolution: 'NodeNext',
+                strict: true,
+                experimentalDecorators: true,
+                emitDecoratorMetadata: true,
+                skipLibCheck: true,
+                noEmit: true,
+            },
+            include: ['src/**/*.ts', 'frontend.ts'],
+        }),
+    );
+    const { generate } = await import(pathToFileURL(path.join(packageDir, 'dist/generator.js')).href);
+    const generated = await generate(
+        {
+            rootModule: './src/app/app.module.ts#AppModule',
+            tsconfig: './tsconfig.generated.json',
+            output: './src/app/generated.ts',
+        },
+        temp,
+    );
+    assert.deepEqual(generated.methods, ['getReport', 'listReports', 'whoAmI']);
+    execFileSync(
+        process.execPath,
+        [path.join(root, 'node_modules/typescript/bin/tsc'), '-p', path.join(temp, 'tsconfig.generated.json')],
+        { cwd: temp, stdio: 'inherit' },
+    );
+}
 
 try {
     await mkdir(tarballs, { recursive: true });
@@ -112,6 +217,7 @@ namespace.notARealMethod();
         cwd: temp,
         stdio: 'inherit',
     });
+    await checkGeneratedOutput(temp, packageDir);
     execFileSync(process.execPath, ['--input-type=module', '-e', `
       const lib = await import(${JSON.stringify(path.join(packageDir, 'dist/index.js'))});
       const config = await import(${JSON.stringify(path.join(packageDir, 'dist/config.js'))});
