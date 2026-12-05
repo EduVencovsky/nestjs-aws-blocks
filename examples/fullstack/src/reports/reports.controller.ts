@@ -30,7 +30,7 @@ export class ReportsController {
     }
 
     @RpcMethod()
-    @UseGuards(AuthGuard, AdminGuard)
+    @UseGuards(AdminGuard)
     @UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
     async createReport(input: CreateReportDto, @RpcContext() context: BlocksContext) {
         const user = await this.auth.requireAuth(context);

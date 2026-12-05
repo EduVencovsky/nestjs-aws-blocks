@@ -1,6 +1,8 @@
 node_modules/
 dist/
 .build/
+.blocks/
+.blocks-sandbox/
 test-dist/
 coverage/
 .nyc_output/
