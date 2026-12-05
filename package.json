@@ -80,7 +80,7 @@
     "@arethetypeswrong/cli": "^0.18.5",
     "@aws-blocks/blocks": "^0.7.0",
     "@aws-blocks/core": "^0.6.0",
-    "@biomejs/biome": "^2.5.15",
+    "@biomejs/biome": "^2.6.9",
     "@changesets/cli": "^3.1.0",
     "@nestjs/common": "^11.1.0",
     "@nestjs/core": "^11.1.0",
