@@ -59,6 +59,22 @@ function describeError(error: unknown): { message: string; stack?: string } {
     return error instanceof Error ? { message: error.message, stack: error.stack } : { message: String(error) };
 }
 
+/**
+ * Selects a module context by class. Nest throws UnknownModuleException for dynamic module
+ * classes (their token includes the module metadata), so any failure here means "no static host".
+ */
+function selectHostModule(
+    app: INestApplicationContext,
+    host: Type<unknown> | undefined,
+): INestApplicationContext | undefined {
+    if (!host) return undefined;
+    try {
+        return app.select(host);
+    } catch {
+        return undefined;
+    }
+}
+
 /** Returns the AWS Blocks context passed to a Nest RPC guard or interceptor. */
 export function getBlocksContext(context: ExecutionContext): BlocksContext {
     const blocksContext = blocksContexts.get(context);
@@ -160,7 +176,7 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
         }
     }
     let appPromise: Promise<INestApplicationContext> | undefined;
-    let controllerMapPromise: Promise<Map<Type<unknown>, Type<unknown>>> | undefined;
+    let controllerMapPromise: Promise<Map<Type<unknown>, INestApplicationContext | undefined>> | undefined;
 
     const getApp = (): Promise<INestApplicationContext> => {
         if (!appPromise) {
@@ -202,16 +218,23 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
         return appPromise;
     };
 
-    const getControllers = async (): Promise<Map<Type<unknown>, Type<unknown>>> => {
+    /**
+     * Maps each discovered controller class to the Nest module context that hosts it. A class registered in
+     * several modules keeps the first host discovered. The value is undefined when Nest cannot select the host
+     * by class, which happens for dynamic modules; those controllers resolve from the application context.
+     */
+    const getControllers = async (): Promise<Map<Type<unknown>, INestApplicationContext | undefined>> => {
         if (!controllerMapPromise) {
             controllerMapPromise = getApp()
                 .then(async (app) => {
                     const { core } = await loadNest();
                     const discovery = app.get(core.DiscoveryService, { strict: false });
-                    const found = new Map<Type<unknown>, Type<unknown>>();
+                    const found = new Map<Type<unknown>, INestApplicationContext | undefined>();
                     for (const wrapper of discovery.getControllers()) {
                         if (!wrapper.metatype) continue;
-                        found.set(wrapper.metatype as Type<unknown>, wrapper.metatype as Type<unknown>);
+                        const controller = wrapper.metatype as Type<unknown>;
+                        if (found.has(controller)) continue;
+                        found.set(controller, selectHostModule(app, wrapper.host?.metatype));
                     }
                     const methodsByController = new Map<Type<unknown>, Map<string, string>>();
                     for (const [rpcName, descriptor] of Object.entries(options.manifest.methods)) {
@@ -221,12 +244,11 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                                 `RPC manifest mismatch: controller resolver for "${rpcName}" did not return a class token.`,
                             );
                         }
-                        const controller = found.get(token);
-                        if (!controller)
+                        if (!found.has(token))
                             throw new Error(
                                 `RPC manifest mismatch: controller "${token.name}" for "${rpcName}" was not discovered.`,
                             );
-                        const handler = (controller.prototype as Record<string, unknown>)[descriptor.methodName];
+                        const handler = (token.prototype as Record<string, unknown>)[descriptor.methodName];
                         if (typeof handler !== 'function')
                             throw new Error(
                                 `RPC manifest mismatch: ${token.name}.${descriptor.methodName} is not a runtime method.`,
@@ -333,6 +355,7 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                     const controllers = await getControllers();
                     const token = await descriptor.resolveController();
                     if (!controllers.has(token)) throw new Error(`RPC controller "${token.name}" was not found.`);
+                    const hostModule = controllers.get(token);
                     const contextId = core.ContextIdFactory.create();
                     const requestScope = {
                         blocksContext: context,
@@ -349,7 +372,14 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                                 app.resolve<Instance>(wrapper.token as Type<Instance>, contextId, { strict: false }),
                             ),
                         );
-                    const controllerInstance = await app.resolve(token, contextId, { strict: false });
+                    // Controllers and class or method enhancers resolve in their host module, so two modules that
+                    // provide the same class keep their own instances. Only dynamic-module hosts fall back to the
+                    // application context.
+                    const resolveInHost = <Instance>(type: Type<Instance>): Promise<Instance> =>
+                        hostModule
+                            ? hostModule.resolve(type, contextId, { strict: true })
+                            : app.resolve(type, contextId, { strict: false });
+                    const controllerInstance = await resolveInHost(token);
                     const method = (controllerInstance as Record<string, (...args: unknown[]) => unknown>)[
                         descriptor.methodName
                     ];
@@ -384,9 +414,7 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                                     ? (guardToken as Type<unknown>)
                                     : (guardToken.constructor as Type<unknown>);
                             const guard = (
-                                typeof guardToken === 'function'
-                                    ? await app.resolve(guardType, contextId, { strict: false })
-                                    : guardToken
+                                typeof guardToken === 'function' ? await resolveInHost(guardType) : guardToken
                             ) as {
                                 canActivate: (
                                     context: ExecutionContext,
@@ -417,9 +445,7 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                                 ...controllerPipes,
                                 ...methodPipes,
                             ].map((pipe) =>
-                                typeof pipe === 'function'
-                                    ? app.resolve(pipe as Type<PipeTransform>, contextId, { strict: false })
-                                    : pipe,
+                                typeof pipe === 'function' ? resolveInHost(pipe as Type<PipeTransform>) : pipe,
                             ),
                         );
                         const paramTypes =
@@ -461,7 +487,7 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                                 ...methodInterceptors,
                             ].map((interceptor) =>
                                 typeof interceptor === 'function'
-                                    ? app.resolve(interceptor as Type<NestInterceptor>, contextId, { strict: false })
+                                    ? resolveInHost(interceptor as Type<NestInterceptor>)
                                     : interceptor,
                             ),
                         );
@@ -498,9 +524,7 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                                 ...scopedFilters,
                                 ...applicationConfig.getGlobalFilters(),
                             ].map((filter) =>
-                                typeof filter === 'function'
-                                    ? app.resolve(filter as Type<ExceptionFilter>, contextId, { strict: false })
-                                    : filter,
+                                typeof filter === 'function' ? resolveInHost(filter as Type<ExceptionFilter>) : filter,
                             ),
                         );
                         for (const filter of filters) {

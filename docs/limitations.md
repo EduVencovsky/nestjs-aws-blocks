@@ -17,6 +17,10 @@ The generator analyzes the static Nest module graph without evaluating project c
 
 Overloads, generic methods, rest parameters, explicit `this` parameters, computed RPC names, server-only AWS SDK/CDK/Nest/AWS Blocks implementation types, and obvious non-JSON types such as `Date`, `Map`, `bigint`, and `symbol` are rejected. RPC arguments use positional JSON-RPC values. The generator removes only parameters marked with `@RpcContext()`; it does not infer injection from parameter types. Ensure public argument and result types can be represented by AWS Blocks' type/spec tooling and JSON transport.
 
+## Module identity
+
+Controllers, and the class guards, pipes, interceptors and filters declared on them, resolve in the module that hosts the controller. Two modules that provide the same class each get their own instance. A controller class registered in several modules is resolved once, in the first host module discovered; the other registrations are ignored. Controllers of dynamic modules cannot be selected by class, so they resolve from the application context. Global `APP_*` enhancers are shared by the whole application, as Nest defines them.
+
 ## Execution pipeline
 
 Guards execute before pipes/interceptors and prevent the controller method from running when access is denied. Guards, pipes, and interceptors registered through class, method, and supported global Nest enhancer APIs are handled by the adapter. RPC exception filters can return a value to handle an exception; filters that write to an HTTP response do not apply. Nest `HttpException` values are translated to AWS Blocks `ApiError` with the Nest status and response message.

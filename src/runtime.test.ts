@@ -6,6 +6,7 @@ import {
     type ArgumentMetadata,
     type CanActivate,
     Controller,
+    type DynamicModule,
     type ExceptionFilter,
     Catch,
     type ExecutionContext,
@@ -19,6 +20,7 @@ import {
     type NestInterceptor,
     type PipeTransform,
     type Provider,
+    type Type,
     Scope as ProviderScope,
     UseGuards,
     UseFilters,
@@ -995,6 +997,132 @@ describe('AWS Blocks handler adapter', () => {
         const serialized = JSON.stringify([...mismatch, ...initFailure]);
         assert.ok(!serialized.includes(secret) && !serialized.includes('super-secret-token'));
         Logger.overrideLogger(new Logger());
+    });
+
+    it('resolves controllers and class enhancers in their own host module', async () => {
+        const trace: string[] = [];
+        @Injectable()
+        class LabelGuard implements CanActivate {
+            constructor(@Inject('MODULE_LABEL') private readonly label: string) {}
+            canActivate(): boolean {
+                trace.push(this.label);
+                return true;
+            }
+        }
+        @Controller()
+        @UseGuards(LabelGuard)
+        class FirstController {
+            @RpcMethod()
+            first(): string {
+                return 'first';
+            }
+        }
+        @Module({
+            controllers: [FirstController],
+            providers: [LabelGuard, { provide: 'MODULE_LABEL', useValue: 'first-module' }],
+        })
+        class FirstModule {}
+        @Controller()
+        @UseGuards(LabelGuard)
+        class SecondController {
+            @RpcMethod()
+            second(): string {
+                return 'second';
+            }
+        }
+        @Module({
+            controllers: [SecondController],
+            providers: [LabelGuard, { provide: 'MODULE_LABEL', useValue: 'second-module' }],
+        })
+        class SecondModule {}
+        @Controller()
+        class SharedController {
+            constructor(@Inject('MODULE_LABEL') private readonly label: string) {}
+            @RpcMethod()
+            shared(): string {
+                return this.label;
+            }
+        }
+        @Module({
+            controllers: [SharedController],
+            providers: [{ provide: 'MODULE_LABEL', useValue: 'shared-first' }],
+        })
+        class SharedFirstModule {}
+        @Module({
+            controllers: [SharedController],
+            providers: [{ provide: 'MODULE_LABEL', useValue: 'shared-second' }],
+        })
+        class SharedSecondModule {}
+        @Module({})
+        class DynamicHostModule {
+            static register(label: string): DynamicModule {
+                @Controller()
+                class DynamicController {
+                    @RpcMethod()
+                    dynamic(): string {
+                        return label;
+                    }
+                }
+                return { module: DynamicHostModule, controllers: [DynamicController] };
+            }
+        }
+        const dynamicHost = DynamicHostModule.register('dynamic');
+        @Module({
+            imports: [FirstModule, SecondModule, SharedFirstModule, SharedSecondModule, dynamicHost],
+        })
+        class SplitRootModule {}
+        const splitManifest = defineRpcManifest<{
+            first: () => string;
+            second: () => string;
+            shared: () => string;
+            dynamic: () => string;
+        }>({
+            version: 1,
+            methods: {
+                first: {
+                    resolveController: async () => FirstController,
+                    methodName: 'first',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+                second: {
+                    resolveController: async () => SecondController,
+                    methodName: 'second',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+                shared: {
+                    resolveController: async () => SharedController,
+                    methodName: 'shared',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+                dynamic: {
+                    resolveController: async () => dynamicHost.controllers?.[0] as Type<unknown>,
+                    methodName: 'dynamic',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+            },
+        });
+        const split = createNestHandlers({ manifest: splitManifest, module: () => SplitRootModule });
+        try {
+            const client = split(context);
+            assert.equal(await client.first(), 'first');
+            assert.equal(await client.second(), 'second');
+            assert.deepEqual(
+                trace.splice(0),
+                ['first-module', 'second-module'],
+                'each module guard sees its own provider',
+            );
+            assert.equal(
+                await client.shared(),
+                'shared-first',
+                'a controller class in two modules resolves in the first host module',
+            );
+        } finally {
+            await split.close();
+        }
     });
 
     it('allows truthy guard results and rejects falsy ones with 403', async () => {
