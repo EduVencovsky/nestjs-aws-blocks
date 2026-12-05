@@ -64,7 +64,7 @@
     "changeset": "changeset"
   },
   "peerDependencies": {
-    "@aws-blocks/core": "^0.6.0",
+    "@aws-blocks/core": "^0.8.0",
     "@nestjs/common": "^11.0.0",
     "@nestjs/core": "^11.0.0",
     "reflect-metadata": "^0.2.2",
@@ -79,7 +79,7 @@
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.18.5",
     "@aws-blocks/blocks": "^0.7.0",
-    "@aws-blocks/core": "^0.6.0",
+    "@aws-blocks/core": "^0.8.0",
     "@biomejs/biome": "^2.5.15",
     "@changesets/cli": "^3.1.0",
     "@nestjs/common": "^11.1.0",
