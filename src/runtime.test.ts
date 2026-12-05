@@ -14,6 +14,7 @@ import {
     Module,
     type NestInterceptor,
     type PipeTransform,
+    type Provider,
     Scope as ProviderScope,
     UseGuards,
     UseFilters,
@@ -430,6 +431,55 @@ const context: BlocksContext = {
     response: { headers: new Headers(), status: 200, send: () => undefined },
 };
 
+/**
+ * Calls a controller registered with the given global enhancer providers. `ping` runs the
+ * guard, interceptor and pipe; `fail` throws ScopedFailure so the filter runs.
+ */
+async function callScopedEnhancers(providers: Provider[], trace: string[]): Promise<void> {
+    class ScopedFailure extends Error {}
+    @Controller()
+    class ScopedEnhancerController {
+        @RpcMethod()
+        ping(value: string): string {
+            return value;
+        }
+
+        @RpcMethod()
+        fail(): never {
+            throw new ScopedFailure('scoped');
+        }
+    }
+    @Module({ controllers: [ScopedEnhancerController], providers })
+    class ScopedEnhancerModule {}
+    const scopedManifest = defineRpcManifest<{ ping: (value: string) => string; fail: () => unknown }>({
+        version: 1,
+        methods: {
+            ping: {
+                resolveController: async () => ScopedEnhancerController,
+                methodName: 'ping',
+                parameterCount: 1,
+                requiredArguments: 1,
+            },
+            fail: {
+                resolveController: async () => ScopedEnhancerController,
+                methodName: 'fail',
+                parameterCount: 0,
+                requiredArguments: 0,
+            },
+        },
+    });
+    const handler = createNestHandlers({ manifest: scopedManifest, module: () => ScopedEnhancerModule });
+    try {
+        const client = handler(context);
+        assert.equal(await client.ping('hi'), 'hi');
+        assert.deepEqual(trace.splice(0), ['guard', 'interceptor', 'pipe']);
+        assert.deepEqual(await client.fail(), { handled: 'scoped' });
+        assert.deepEqual(trace.splice(0), ['guard', 'interceptor', 'filter']);
+    } finally {
+        await handler.close();
+    }
+}
+
 describe('AWS Blocks handler adapter', () => {
     it('rejects static RPC methods and Nest lifecycle hooks at decoration time', () => {
         assert.throws(() => {
@@ -535,6 +585,100 @@ describe('AWS Blocks handler adapter', () => {
                     module: () => TestModule,
                 }),
             /Unsupported RPC manifest/,
+        );
+    });
+
+    it('runs request-scoped global enhancers registered as APP_* class providers', async () => {
+        const trace: string[] = [];
+        @Injectable()
+        class ClassScopedGuard implements CanActivate {
+            canActivate(): boolean {
+                trace.push('guard');
+                return true;
+            }
+        }
+        @Injectable()
+        class ClassScopedPipe implements PipeTransform {
+            transform(value: unknown): unknown {
+                trace.push('pipe');
+                return value;
+            }
+        }
+        @Injectable()
+        class ClassScopedInterceptor implements NestInterceptor {
+            intercept(_context: ExecutionContext, next: { handle(): import('rxjs').Observable<unknown> }) {
+                trace.push('interceptor');
+                return next.handle();
+            }
+        }
+        @Catch()
+        @Injectable()
+        class ClassScopedFilter implements ExceptionFilter {
+            catch(exception: Error) {
+                trace.push('filter');
+                return { handled: exception.message };
+            }
+        }
+        await callScopedEnhancers(
+            [
+                { provide: APP_GUARD, useClass: ClassScopedGuard, scope: ProviderScope.REQUEST },
+                { provide: APP_INTERCEPTOR, useClass: ClassScopedInterceptor, scope: ProviderScope.REQUEST },
+                { provide: APP_PIPE, useClass: ClassScopedPipe, scope: ProviderScope.REQUEST },
+                { provide: APP_FILTER, useClass: ClassScopedFilter, scope: ProviderScope.REQUEST },
+            ],
+            trace,
+        );
+    });
+
+    it('runs request-scoped global enhancers registered as APP_* factory providers', async () => {
+        const trace: string[] = [];
+        await callScopedEnhancers(
+            [
+                {
+                    provide: APP_GUARD,
+                    useFactory: () => ({
+                        canActivate: () => {
+                            trace.push('guard');
+                            return true;
+                        },
+                    }),
+                    scope: ProviderScope.REQUEST,
+                },
+                {
+                    provide: APP_INTERCEPTOR,
+                    useFactory: () => ({
+                        intercept: (
+                            _context: ExecutionContext,
+                            next: { handle(): import('rxjs').Observable<unknown> },
+                        ) => {
+                            trace.push('interceptor');
+                            return next.handle();
+                        },
+                    }),
+                    scope: ProviderScope.REQUEST,
+                },
+                {
+                    provide: APP_PIPE,
+                    useFactory: () => ({
+                        transform: (value: unknown) => {
+                            trace.push('pipe');
+                            return value;
+                        },
+                    }),
+                    scope: ProviderScope.REQUEST,
+                },
+                {
+                    provide: APP_FILTER,
+                    useFactory: () => ({
+                        catch: (exception: Error) => {
+                            trace.push('filter');
+                            return { handled: exception.message };
+                        },
+                    }),
+                    scope: ProviderScope.REQUEST,
+                },
+            ],
+            trace,
         );
     });
 

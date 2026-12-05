@@ -302,6 +302,15 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                         response: context.response,
                     };
                     app.registerRequestByContextId(requestScope, contextId);
+                    // Request-scoped APP_* enhancers are registered under generated tokens, not their classes.
+                    const resolveRequestScoped = <Instance>(
+                        wrappers: readonly { token: unknown }[],
+                    ): Promise<Instance[]> =>
+                        Promise.all(
+                            wrappers.map((wrapper) =>
+                                app.resolve<Instance>(wrapper.token as Type<Instance>, contextId, { strict: false }),
+                            ),
+                        );
                     const controllerInstance = await app.resolve(token, contextId, { strict: false });
                     const method = (controllerInstance as Record<string, (...args: unknown[]) => unknown>)[
                         descriptor.methodName
@@ -330,12 +339,12 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                             (Reflect.getMetadata('__guards__', method) as
                                 | readonly (Type<unknown> | { canActivate: AnyMethod })[]
                                 | undefined) ?? [];
-                        const scopedGuardTokens = applicationConfig
-                            .getGlobalRequestGuards()
-                            .map((wrapper) => wrapper.metatype as Type<unknown>);
+                        const scopedGuards = await resolveRequestScoped<{ canActivate: AnyMethod }>(
+                            applicationConfig.getGlobalRequestGuards(),
+                        );
                         for (const guardToken of [
                             ...applicationConfig.getGlobalGuards(),
-                            ...scopedGuardTokens,
+                            ...scopedGuards,
                             ...classGuards,
                             ...methodGuards,
                         ]) {
@@ -356,9 +365,9 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                             const result = isObservable(allowed) ? await lastValueFrom(allowed) : await allowed;
                             if (!result) throw new common.ForbiddenException();
                         }
-                        const scopedPipeTokens = applicationConfig
-                            .getGlobalRequestPipes()
-                            .map((wrapper) => wrapper.metatype as Type<PipeTransform>);
+                        const scopedPipes = await resolveRequestScoped<PipeTransform>(
+                            applicationConfig.getGlobalRequestPipes(),
+                        );
                         const controllerPipes =
                             (Reflect.getMetadata('__pipes__', token) as
                                 | readonly (Type<unknown> | PipeTransform)[]
@@ -370,7 +379,7 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                         const pipes = await Promise.all(
                             [
                                 ...applicationConfig.getGlobalPipes(),
-                                ...scopedPipeTokens,
+                                ...scopedPipes,
                                 ...controllerPipes,
                                 ...methodPipes,
                             ].map((pipe) =>
@@ -399,9 +408,9 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                             const result = await method.apply(controllerInstance, args);
                             return isObservable(result) ? await lastValueFrom(result) : result;
                         };
-                        const scopedInterceptorTokens = applicationConfig
-                            .getGlobalRequestInterceptors()
-                            .map((wrapper) => wrapper.metatype as Type<NestInterceptor>);
+                        const scopedInterceptors = await resolveRequestScoped<NestInterceptor>(
+                            applicationConfig.getGlobalRequestInterceptors(),
+                        );
                         const controllerInterceptors =
                             (Reflect.getMetadata('__interceptors__', token) as
                                 | readonly (Type<unknown> | NestInterceptor)[]
@@ -413,7 +422,7 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                         const interceptors = await Promise.all(
                             [
                                 ...applicationConfig.getGlobalInterceptors(),
-                                ...scopedInterceptorTokens,
+                                ...scopedInterceptors,
                                 ...controllerInterceptors,
                                 ...methodInterceptors,
                             ].map((interceptor) =>
@@ -437,9 +446,9 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                         };
                         return await invokeWithInterceptor(0);
                     } catch (exception) {
-                        const scopedFilters = applicationConfig
-                            .getGlobalRequestFilters()
-                            .map((wrapper) => wrapper.metatype as Type<ExceptionFilter>);
+                        const scopedFilters = await resolveRequestScoped<ExceptionFilter>(
+                            applicationConfig.getGlobalRequestFilters(),
+                        );
                         const methodFilters =
                             (Reflect.getMetadata('__exceptionFilters__', method) as
                                 | readonly (Type<ExceptionFilter> | ExceptionFilter)[]
