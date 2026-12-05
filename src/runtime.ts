@@ -290,6 +290,15 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
             Object.defineProperty(methods, name, {
                 enumerable: true,
                 value: async (...clientArgs: unknown[]) => {
+                    const contextPositions = descriptor.contextParameters ?? [];
+                    const maxClientArgs = descriptor.parameterCount - contextPositions.length;
+                    if (clientArgs.length < descriptor.requiredArguments || clientArgs.length > maxClientArgs) {
+                        throw new ApiError(
+                            `RPC method "${name}" expects ${descriptor.requiredArguments}${descriptor.requiredArguments === maxClientArgs ? '' : ` to ${maxClientArgs}`} client argument(s), received ${clientArgs.length}.`,
+                            400,
+                            { name: 'BadRequest' },
+                        );
+                    }
                     const { common, core } = await loadNest();
                     const app = await getApp();
                     const controllers = await getControllers();
@@ -315,13 +324,6 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                     const method = (controllerInstance as Record<string, (...args: unknown[]) => unknown>)[
                         descriptor.methodName
                     ];
-                    const contextPositions = descriptor.contextParameters ?? [];
-                    const maxClientArgs = descriptor.parameterCount - contextPositions.length;
-                    if (clientArgs.length < descriptor.requiredArguments || clientArgs.length > maxClientArgs) {
-                        throw new TypeError(
-                            `RPC method "${name}" expects ${descriptor.requiredArguments}${descriptor.requiredArguments === maxClientArgs ? '' : ` to ${maxClientArgs}`} client argument(s), received ${clientArgs.length}.`,
-                        );
-                    }
                     const args = new Array<unknown>(descriptor.parameterCount);
                     let clientIndex = 0;
                     for (let index = 0; index < descriptor.parameterCount; index++) {

@@ -789,6 +789,55 @@ describe('AWS Blocks handler adapter', () => {
         }
     });
 
+    it('rejects wrong client argument counts as 400 before creating a controller instance', async () => {
+        let constructed = 0;
+        @Controller({ scope: ProviderScope.REQUEST })
+        class CountedController {
+            constructor() {
+                constructed++;
+            }
+
+            @RpcMethod()
+            echo(value: string): string {
+                return value;
+            }
+        }
+        @Module({ controllers: [CountedController] })
+        class CountedModule {}
+        const countedManifest = defineRpcManifest<{ echo: (value: string) => string }>({
+            version: 1,
+            methods: {
+                echo: {
+                    resolveController: async () => CountedController,
+                    methodName: 'echo',
+                    parameterCount: 1,
+                    requiredArguments: 1,
+                },
+            },
+        });
+        const counted = createNestHandlers({ manifest: countedManifest, module: () => CountedModule });
+        try {
+            const client = counted(context) as unknown as { echo: (...args: unknown[]) => Promise<string> };
+            await assert.rejects(
+                client.echo(),
+                (error: unknown) =>
+                    error instanceof ApiError &&
+                    error.status === 400 &&
+                    /expects 1 client argument\(s\), received 0/.test(error.message),
+            );
+            await assert.rejects(
+                client.echo('a', 'b'),
+                (error: unknown) =>
+                    error instanceof ApiError && error.status === 400 && /received 2/.test(error.message),
+            );
+            assert.equal(constructed, 0, 'argument validation must run before the controller is created');
+            assert.equal(await client.echo('ok'), 'ok');
+            assert.equal(constructed, 1);
+        } finally {
+            await counted.close();
+        }
+    });
+
     it('allows truthy guard results and rejects falsy ones with 403', async () => {
         @Injectable()
         class ToggleGuard implements CanActivate {
