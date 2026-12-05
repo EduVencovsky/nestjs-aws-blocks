@@ -25,6 +25,10 @@ Controllers, and the class guards, pipes, interceptors and filters declared on t
 
 `close()` waits for RPC calls that are already running, then closes the Nest application. Calls made while `close()` is pending wait for it and then start a new application. An RPC handler that starts another RPC call through the same factory after `close()` has begun waits for that close, so the handler waits for itself. Avoid nested calls to the same factory during shutdown.
 
+## Convenience namespace
+
+`createNestApiNamespace()` is not provided. The AWS Blocks OpenRPC extractor (`@aws-blocks/core` 0.6.0) reads method types from the application's own `new ApiNamespace(...)` call and from identifiers bound to other initializers. A helper in this package would construct the namespace inside the library, and its return type is the namespace type `AsyncAPI<T>`. Running `rpc:spec` on an export that held that type reported every parameter as `args: object` instead of the generated names, so the explicit `new ApiNamespace(...)` form stays the supported path. The example binds it to `nestApi` and passes it through a typed helper that names the generated client.
+
 ## Execution pipeline
 
 Guards execute before pipes/interceptors and prevent the controller method from running when access is denied. Guards, pipes, and interceptors registered through class, method, and supported global Nest enhancer APIs are handled by the adapter. RPC exception filters can return a value to handle an exception; filters that write to an HTTP response do not apply. Nest `HttpException` values are translated to AWS Blocks `ApiError` with the Nest status and response message.

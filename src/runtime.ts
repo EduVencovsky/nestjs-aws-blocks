@@ -13,7 +13,13 @@ import type {
 } from '@nestjs/common';
 import { defer, from, isObservable, lastValueFrom, of } from 'rxjs';
 import { switchMap } from 'rxjs/operators';
-import { getRpcArgPipes, getRpcContextParameters, getRpcMethodMetadata, isReservedRpcName } from './decorators.js';
+import {
+    getRpcArgPipes,
+    getRpcContextParameters,
+    getRpcMethodMetadata,
+    isPublicRpcMethod,
+    isReservedRpcName,
+} from './decorators.js';
 import { getApplicationConfig } from './nest-compat.js';
 import { BLOCKS_RPC_CONTEXT, type BlocksContext, type RpcClientContract, type RpcManifest } from './types.js';
 
@@ -93,6 +99,11 @@ export interface CreateNestHandlersOptions<T extends Record<string, (...args: ne
     module: () => Type<unknown> | DynamicModule | Promise<Type<unknown> | DynamicModule>;
     /** `true` enables Nest's full default logger. By default only Nest errors and warnings are written. */
     logger?: boolean;
+    /**
+     * `true` fails initialization when an RPC method has no guard (global, controller or method) and no
+     * `@PublicRpc()` marker. A guard is checked for presence only; this option does not verify what it enforces.
+     */
+    requireExplicitAccess?: boolean;
 }
 
 export type NestHandlerFactory<T extends Record<string, (...args: never[]) => unknown>> = ApiHandler<
@@ -160,6 +171,7 @@ interface PreparedMethod {
     readonly classEnhancers: EnhancerMetadata;
     readonly methodEnhancers: EnhancerMetadata;
     readonly argumentPipes: ReadonlyMap<number, readonly unknown[]>;
+    readonly isPublic: boolean;
 }
 
 interface RpcRuntime {
@@ -344,7 +356,24 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                 classEnhancers: readEnhancerMetadata(token, constants),
                 methodEnhancers: readEnhancerMetadata(handler as AnyMethod, constants),
                 argumentPipes: getRpcArgPipes(handler as AnyMethod),
+                isPublic: isPublicRpcMethod(handler as AnyMethod),
             });
+        }
+        const applicationConfig = getApplicationConfig(app);
+        if (options.requireExplicitAccess) {
+            const hasGlobalGuard =
+                applicationConfig.getGlobalGuards().length > 0 || applicationConfig.getGlobalRequestGuards().length > 0;
+            for (const [rpcName, method] of methods) {
+                const guarded =
+                    hasGlobalGuard ||
+                    method.classEnhancers.guards.length > 0 ||
+                    method.methodEnhancers.guards.length > 0;
+                if (!guarded && !method.isPublic) {
+                    throw new Error(
+                        `RPC method "${rpcName}" has no guard and is not marked @PublicRpc(); requireExplicitAccess is enabled.`,
+                    );
+                }
+            }
         }
 
         const publicMethods = new Map<string, { controller: Type<unknown>; method: string }>();
@@ -376,7 +405,7 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                 prototype = Object.getPrototypeOf(prototype) as object | null;
             }
         }
-        return { app, applicationConfig: getApplicationConfig(app), methods };
+        return { app, applicationConfig, methods };
     };
 
     const getRuntime = (): Promise<RpcRuntime> => {

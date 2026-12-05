@@ -32,7 +32,7 @@ import {
 import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR, APP_PIPE, BaseExceptionFilter } from '@nestjs/core';
 import { of } from 'rxjs';
 import { map } from 'rxjs/operators';
-import { RpcArg, RpcContext, RpcMethod } from './decorators.js';
+import { PublicRpc, RpcArg, RpcContext, RpcMethod } from './decorators.js';
 import { defineRpcManifest } from './manifest.js';
 import { createNestHandlers } from './runtime.js';
 import { BLOCKS_RPC_CONTEXT, type BlocksContext } from './types.js';
@@ -1320,6 +1320,107 @@ describe('AWS Blocks handler adapter', () => {
             }
         } finally {
             await toggle.close();
+        }
+    });
+
+    it('requires a guard or @PublicRpc() on every RPC method when requireExplicitAccess is set', async () => {
+        @Controller()
+        class AccessController {
+            @RpcMethod()
+            @UseGuards(PassingGuard)
+            guarded(): string {
+                return 'guarded';
+            }
+            @RpcMethod()
+            @PublicRpc()
+            open(): string {
+                return 'open';
+            }
+        }
+        @Controller()
+        class UnprotectedController {
+            @RpcMethod()
+            unprotected(): string {
+                return 'unprotected';
+            }
+        }
+        @Module({ controllers: [AccessController], providers: [PassingGuard] })
+        class AccessModule {}
+        @Module({ controllers: [AccessController, UnprotectedController], providers: [PassingGuard] })
+        class MixedModule {}
+        @Module({
+            controllers: [AccessController, UnprotectedController],
+            providers: [{ provide: APP_GUARD, useClass: PassingGuard }],
+        })
+        class GlobalGuardModule {}
+        const method = (controller: Type<unknown>, methodName: string) => ({
+            resolveController: async () => controller,
+            methodName,
+            parameterCount: 0,
+            requiredArguments: 0,
+        });
+        const accessManifest = defineRpcManifest<{ guarded: () => string; open: () => string }>({
+            version: 1,
+            methods: {
+                guarded: method(AccessController, 'guarded'),
+                open: method(AccessController, 'open'),
+            },
+        });
+        const mixedManifest = defineRpcManifest<{
+            guarded: () => string;
+            open: () => string;
+            unprotected: () => string;
+        }>({
+            version: 1,
+            methods: {
+                guarded: method(AccessController, 'guarded'),
+                open: method(AccessController, 'open'),
+                unprotected: method(UnprotectedController, 'unprotected'),
+            },
+        });
+
+        const strict = createNestHandlers({
+            manifest: accessManifest,
+            module: () => AccessModule,
+            requireExplicitAccess: true,
+        });
+        try {
+            assert.equal(await strict(context).guarded(), 'guarded');
+            assert.equal(await strict(context).open(), 'open');
+        } finally {
+            await strict.close();
+        }
+
+        const rejecting = createNestHandlers({
+            manifest: mixedManifest,
+            module: () => MixedModule,
+            requireExplicitAccess: true,
+        });
+        try {
+            await assert.rejects(
+                rejecting(context).guarded() as unknown as Promise<unknown>,
+                /RPC method "unprotected" has no guard and is not marked @PublicRpc\(\); requireExplicitAccess/,
+            );
+        } finally {
+            await rejecting.close();
+        }
+
+        const globallyGuarded = createNestHandlers({
+            manifest: mixedManifest,
+            module: () => GlobalGuardModule,
+            requireExplicitAccess: true,
+        });
+        try {
+            assert.equal(await globallyGuarded(context).unprotected(), 'unprotected');
+        } finally {
+            await globallyGuarded.close();
+        }
+
+        const lax = createNestHandlers({ manifest: mixedManifest, module: () => MixedModule });
+        try {
+            assert.equal(await lax(context).unprotected(), 'unprotected');
+        } finally {
+            await lax.close();
         }
     });
 

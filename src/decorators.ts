@@ -5,6 +5,7 @@ import type { BlocksContext } from './types.js';
 export const RPC_METHOD_METADATA = Symbol.for('nestjs-aws-blocks:rpc-method');
 export const RPC_CONTEXT_PARAMS = Symbol.for('nestjs-aws-blocks:rpc-context-params');
 export const RPC_ARG_PIPES = Symbol.for('nestjs-aws-blocks:rpc-arg-pipes');
+export const RPC_PUBLIC_METHOD = Symbol.for('nestjs-aws-blocks:rpc-public-method');
 
 export interface RpcMethodOptions {
     name?: string;
@@ -59,6 +60,27 @@ export function RpcMethod(input?: string | RpcMethodOptions): MethodDecorator {
             throw new TypeError(`RPC method name "${name}" is reserved and cannot be exposed.`);
         Reflect.defineMetadata(RPC_METHOD_METADATA, { name } satisfies RpcMethodMetadata, descriptor.value);
     };
+}
+
+/**
+ * Marks an RPC method as intentionally callable without a guard. With `requireExplicitAccess: true`, every
+ * RPC method needs a guard or this marker. The marker does not add any access control.
+ */
+export function PublicRpc(): MethodDecorator {
+    return (target, propertyKey, descriptor) => {
+        if (typeof propertyKey !== 'string' || typeof descriptor?.value !== 'function') {
+            throw new TypeError('@PublicRpc() can only decorate an instance method.');
+        }
+        if (typeof target === 'function') {
+            throw new TypeError(`@PublicRpc() cannot mark static method "${propertyKey}".`);
+        }
+        Reflect.defineMetadata(RPC_PUBLIC_METHOD, true, descriptor.value);
+    };
+}
+
+/** True when the handler carries @PublicRpc(). */
+export function isPublicRpcMethod(handler: AnyMethod): boolean {
+    return Reflect.getMetadata(RPC_PUBLIC_METHOD, handler) === true;
 }
 
 /** Injects the original AWS Blocks request context at this parameter position. */

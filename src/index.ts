@@ -3,6 +3,7 @@ export {
     getRpcArgPipes,
     getRpcContextParameters,
     getRpcMethodMetadata,
+    PublicRpc,
     RPC_ARG_PIPES,
     RPC_CONTEXT_PARAMS,
     RPC_METHOD_METADATA,

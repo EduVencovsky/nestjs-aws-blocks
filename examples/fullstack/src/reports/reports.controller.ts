@@ -1,11 +1,9 @@
-import { Controller, Inject, UseGuards, UseInterceptors, UsePipes, ValidationPipe } from '@nestjs/common';
-import type { BlocksContext } from 'nestjs-aws-blocks';
-import { RpcContext, RpcMethod } from 'nestjs-aws-blocks';
-import type { AppResources } from '../../aws-blocks/resources.js';
+import { Controller, UseGuards, UseInterceptors, UsePipes, ValidationPipe } from '@nestjs/common';
+import { RpcMethod } from 'nestjs-aws-blocks';
 import { AdminGuard } from '../auth/admin.guard.js';
 import { AuthGuard } from '../auth/auth.guard.js';
+import { CurrentUserService } from '../auth/current-user.service.js';
 import { RequestLoggingInterceptor } from '../auth/request-logging.interceptor.js';
-import { AUTH_RESOURCE } from '../blocks-resources.module.js';
 import type { CreateReportDto } from './dto/create-report.dto.js';
 import { ReportsService } from './reports.service.js';
 
@@ -14,7 +12,7 @@ import { ReportsService } from './reports.service.js';
 export class ReportsController {
     constructor(
         private readonly reports: ReportsService,
-        @Inject(AUTH_RESOURCE) private readonly auth: AppResources['auth'],
+        private readonly currentUser: CurrentUserService,
     ) {}
 
     @RpcMethod()
@@ -32,15 +30,15 @@ export class ReportsController {
     @RpcMethod()
     @UseGuards(AdminGuard)
     @UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
-    async createReport(input: CreateReportDto, @RpcContext() context: BlocksContext) {
-        const user = await this.auth.requireAuth(context);
+    async createReport(input: CreateReportDto) {
+        const user = await this.currentUser.requireUser();
         return this.reports.createReport(input.title, user.username);
     }
 
     @RpcMethod()
     @UseGuards(AuthGuard)
-    async listMyReports(@RpcContext() context: BlocksContext) {
-        const user = await this.auth.requireAuth(context);
+    async listMyReports() {
+        const user = await this.currentUser.requireUser();
         return this.reports.listMyReports(user.username);
     }
 }

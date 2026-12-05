@@ -13,6 +13,7 @@ const nestApi = new ApiNamespace(
     'api',
     createNestHandlers({
         manifest: rpcManifest,
+        requireExplicitAccess: true,
         module: async () => {
             const { AppModule } = await import('../src/app.module.js');
             return AppModule.register(resources);

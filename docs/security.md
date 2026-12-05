@@ -12,6 +12,6 @@ createReport(input: CreateReportDto) {
 
 Use `getBlocksContext(executionContext)` from a guard to obtain the original Blocks request, or `@RpcContext()` in the method. Do not trust roles, user IDs, or authorization flags supplied in RPC arguments. A rejected guard runs before pipes, interceptors, and the controller method. If a guard throws a Nest `HttpException`, the adapter returns it through AWS Blocks' normal RPC error path.
 
-The adapter does not currently infer that an arbitrary guard enforces authentication and does not offer a misleading `requireExplicitAccess` mode. Review each exposed method's policy. Avoid logging request bodies or credentials, and do not return server-only resource objects or secrets.
+The adapter does not infer that an arbitrary guard enforces authentication. Set `requireExplicitAccess: true` in `createNestHandlers()` to fail on any RPC method that has no guard (global, controller or method) and no `@PublicRpc()` marker. The marker records that a method is meant to be public; it adds no access control. Review each exposed method's policy, because the check only confirms that a guard exists. See [guards](./guards.md). Avoid logging request bodies or credentials, and do not return server-only resource objects or secrets.
 
 Report security issues privately using the contact details in [SECURITY.md](../SECURITY.md).

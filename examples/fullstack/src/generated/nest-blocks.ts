@@ -29,10 +29,10 @@ export const rpcManifest = defineRpcManifest<GeneratedRpcContract>({
   version: 1,
   methods: {
     ["createArticle"]: { resolveController: () => import("../articles/articles.controller.js").then((module) => module.ArticlesController), methodName: "createArticle", contextParameters: [], parameterCount: 1, requiredArguments: 1 },
-    ["createReport"]: { resolveController: () => import("../reports/reports.controller.js").then((module) => module.ReportsController), methodName: "createReport", contextParameters: [1], parameterCount: 2, requiredArguments: 1 },
+    ["createReport"]: { resolveController: () => import("../reports/reports.controller.js").then((module) => module.ReportsController), methodName: "createReport", contextParameters: [], parameterCount: 1, requiredArguments: 1 },
     ["getReport"]: { resolveController: () => import("../reports/reports.controller.js").then((module) => module.ReportsController), methodName: "getReport", contextParameters: [], parameterCount: 1, requiredArguments: 1 },
     ["listArticles"]: { resolveController: () => import("../articles/articles.controller.js").then((module) => module.ArticlesController), methodName: "listArticles", contextParameters: [], parameterCount: 0, requiredArguments: 0 },
-    ["listMyReports"]: { resolveController: () => import("../reports/reports.controller.js").then((module) => module.ReportsController), methodName: "listMyReports", contextParameters: [0], parameterCount: 1, requiredArguments: 0 },
+    ["listMyReports"]: { resolveController: () => import("../reports/reports.controller.js").then((module) => module.ReportsController), methodName: "listMyReports", contextParameters: [], parameterCount: 0, requiredArguments: 0 },
     ["listReports"]: { resolveController: () => import("../reports/reports.controller.js").then((module) => module.ReportsController), methodName: "listReports", contextParameters: [], parameterCount: 0, requiredArguments: 0 },
   },
 });
