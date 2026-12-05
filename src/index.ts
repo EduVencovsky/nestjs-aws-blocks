@@ -10,7 +10,7 @@ export {
     RpcContext,
     RpcMethod,
 } from './decorators.js';
-export type { RpcManifest, RpcMethodManifest } from './manifest.js';
+export type { RpcClientContract, RpcManifest, RpcMethodManifest } from './manifest.js';
 export { defineRpcManifest } from './manifest.js';
 export type { CreateNestHandlersOptions, NestHandlerFactory } from './runtime.js';
 export { createNestHandlers, getBlocksContext } from './runtime.js';

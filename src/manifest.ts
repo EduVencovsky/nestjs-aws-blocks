@@ -7,4 +7,4 @@ export function defineRpcManifest<T extends Record<string, (...args: never[]) =>
     return manifest;
 }
 
-export type { RpcManifest, RpcMethodManifest } from './types.js';
+export type { RpcClientContract, RpcManifest, RpcMethodManifest } from './types.js';

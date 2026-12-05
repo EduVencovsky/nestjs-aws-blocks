@@ -38,7 +38,7 @@ AWS Blocks resources remain constructed by the AWS Blocks application entry poin
 
 ## Type inference
 
-`GeneratedRpcContract` removes `@RpcContext()` parameter positions while preserving other method parameter and return types. `defineRpcManifest<GeneratedRpcContract>()` makes that type recoverable by `createNestHandlers()` and then by the existing `ApiNamespace` constructor. The frontend continues importing the namespace from `aws-blocks`.
+`GeneratedRpcContract` removes `@RpcContext()` parameter positions while preserving other method parameter and return types. `defineRpcManifest<GeneratedRpcContract>()` makes that type recoverable by `createNestHandlers()` and then by the existing `ApiNamespace` constructor. `createNestHandlers()` types its handler as `RpcClientContract<T>`, which maps every method to a Promise of the unwrapped value, so Observable-returning methods reach the frontend as `Promise<T>` without a cast. The generated `GeneratedRpcClient` type is checked against the namespace in `aws-blocks/index.ts`. The frontend continues importing the namespace from `aws-blocks`.
 
 ## Trade-offs
 

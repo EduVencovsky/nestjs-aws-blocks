@@ -15,7 +15,7 @@ import { defer, from, isObservable, lastValueFrom, of } from 'rxjs';
 import { switchMap } from 'rxjs/operators';
 import { getRpcArgPipes, getRpcContextParameters, getRpcMethodMetadata, isReservedRpcName } from './decorators.js';
 import { getApplicationConfig } from './nest-compat.js';
-import { BLOCKS_RPC_CONTEXT, type BlocksContext, type RpcManifest } from './types.js';
+import { BLOCKS_RPC_CONTEXT, type BlocksContext, type RpcClientContract, type RpcManifest } from './types.js';
 
 const blocksContexts = new WeakMap<ExecutionContext, BlocksContext>();
 type AnyMethod = (...args: never[]) => unknown;
@@ -95,7 +95,9 @@ export interface CreateNestHandlersOptions<T extends Record<string, (...args: ne
     logger?: boolean;
 }
 
-export type NestHandlerFactory<T extends Record<string, (...args: never[]) => unknown>> = ApiHandler<T> & {
+export type NestHandlerFactory<T extends Record<string, (...args: never[]) => unknown>> = ApiHandler<
+    RpcClientContract<T>
+> & {
     /** Closes the lazily created Nest context and permits a later invocation to initialize a fresh one. */
     close(): Promise<void>;
 };
@@ -605,9 +607,7 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
     };
 
     const handlerFactory = (context: BlocksContext) => {
-        const methods = Object.create(null) as {
-            [K in keyof T]: (...args: Parameters<T[K]>) => ReturnType<T[K]>;
-        };
+        const methods = Object.create(null) as RpcClientContract<T>;
         for (const name of Object.keys(options.manifest.methods)) {
             Object.defineProperty(methods, name, {
                 enumerable: true,

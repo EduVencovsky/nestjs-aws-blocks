@@ -431,7 +431,7 @@ describe('RPC manifest generator', () => {
             await mkdir(join(dir, 'aws-blocks'), { recursive: true });
             await writeFile(
                 join(dir, 'aws-blocks', 'index.ts'),
-                "import { ApiNamespace, Scope } from '@aws-blocks/blocks'; import { createNestHandlers } from 'nestjs-aws-blocks'; import type { GeneratedRpcClient } from '../src/generated/nest-blocks.js'; import { rpcManifest } from '../src/generated/nest-blocks.js'; const namespace = new ApiNamespace(new Scope('type-test'), 'api', createNestHandlers({ manifest: rpcManifest, module: async () => (await import('../src/app.module.js')).AppModule })); export const api: GeneratedRpcClient = namespace as unknown as GeneratedRpcClient;\n",
+                "import { ApiNamespace, Scope } from '@aws-blocks/blocks'; import { createNestHandlers } from 'nestjs-aws-blocks'; import { rpcManifest } from '../src/generated/nest-blocks.js'; export const api = new ApiNamespace(new Scope('type-test'), 'api', createNestHandlers({ manifest: rpcManifest, module: async () => (await import('../src/app.module.js')).AppModule }));\n",
             );
             await writeFile(
                 join(dir, 'frontend-types.test.ts'),

@@ -1,3 +1,5 @@
+import type { Observable } from 'rxjs';
+
 export interface BlocksContext {
     request: {
         headers: Headers;
@@ -23,6 +25,16 @@ export interface RpcMethodManifest {
     readonly parameterCount: number;
     readonly requiredArguments: number;
 }
+/** Unwraps Promise and Observable layers from a Nest handler's return type. */
+type RpcResult<R> =
+    R extends PromiseLike<infer Inner> ? RpcResult<Inner> : R extends Observable<infer Value> ? RpcResult<Value> : R;
+/**
+ * The client-facing shape of an RPC contract. Every method returns a Promise of the unwrapped value, so an
+ * Observable-returning Nest method is typed as `Promise<T>` at the client, matching what AWS Blocks awaits.
+ */
+export type RpcClientContract<T extends Record<string, (...args: never[]) => unknown>> = {
+    [K in keyof T]: T[K] extends (...args: infer Args) => infer R ? (...args: Args) => Promise<RpcResult<R>> : never;
+};
 export type RpcManifest<T extends Record<string, (...args: never[]) => unknown>> = {
     readonly version: 1;
     readonly methods: { readonly [K in keyof T]: RpcMethodManifest };

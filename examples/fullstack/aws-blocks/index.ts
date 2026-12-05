@@ -20,7 +20,11 @@ const nestApi = new ApiNamespace(
     }),
 );
 
-// This type-only view makes the generated positional parameter declarations
-// visible to AWS Blocks' OpenRPC extractor. The runtime value remains the same
-// marker-bearing ApiNamespace handler returned above.
-export const api: GeneratedRpcClient = nestApi as unknown as GeneratedRpcClient;
+/**
+ * Passes the namespace through a checked type argument. The compiler verifies that it matches the generated
+ * client, with no cast. The call's declared type is also what AWS Blocks' OpenRPC extractor reads, which keeps
+ * the generated positional parameter names in the spec.
+ */
+const asGeneratedClient = <Client>(client: Client): Client => client;
+
+export const api = asGeneratedClient<GeneratedRpcClient>(nestApi);
