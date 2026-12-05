@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -163,6 +163,10 @@ try {
             `dist/${file} references a source map that is not published`,
         );
     }
+    assert.ok(
+        (await stat(path.join(root, 'dist/cli.js'))).mode & 0o111,
+        'dist/cli.js must be executable so the bin link works after a clean build',
+    );
     assert.ok(await readFile(path.join(packageDir, 'docs', 'limitations.md'), 'utf8'));
     assert.ok(await readFile(path.join(packageDir, 'SECURITY.md'), 'utf8'));
     await writeFile(
