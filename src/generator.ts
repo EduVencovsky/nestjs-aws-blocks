@@ -427,6 +427,12 @@ export async function generate(
 
     const visited = new Set<ts.ClassDeclaration>();
     const controllers = new Set<ts.ClassDeclaration>();
+    // Declarations from .d.ts files or node_modules (e.g. DiscoveryModule, ConfigModule.forRoot()) have no
+    // readable @Module() decorator. They are opaque library modules: no controllers and no recursion.
+    const isExternalClass = (declaration: ts.ClassDeclaration): boolean => {
+        const source = declaration.getSourceFile();
+        return source.isDeclarationFile || program.isSourceFileFromExternalLibrary(source);
+    };
     const visitModule = (moduleClass: ts.ClassDeclaration): void => {
         if (visited.has(moduleClass)) return;
         visited.add(moduleClass);
@@ -462,8 +468,11 @@ export async function generate(
                         `Cannot resolve ${key} entry "${item.getText()}" in ${moduleClass.name?.text ?? '<anonymous>'}; use a statically imported class reference.`,
                     );
                 }
-                if (key === 'imports') visitModule(target);
-                else controllers.add(target);
+                if (key !== 'imports') {
+                    controllers.add(target);
+                } else if (!isExternalClass(target)) {
+                    visitModule(target);
+                }
             }
         }
     };

@@ -134,6 +134,59 @@ describe('RPC manifest generator', () => {
         }
     });
 
+    it('treats third-party modules as opaque and still lists project controllers', async () => {
+        const dir = await mkdtemp(join(tmpdir(), 'nestjs-aws-blocks-third-party-'));
+        try {
+            await mkdir(join(dir, 'src', 'vendor'), { recursive: true });
+            await symlink(join(process.cwd(), 'node_modules'), join(dir, 'node_modules'), 'dir');
+            await writeFile(
+                join(dir, 'tsconfig.json'),
+                JSON.stringify({
+                    compilerOptions: {
+                        target: 'ES2022',
+                        module: 'NodeNext',
+                        moduleResolution: 'NodeNext',
+                        experimentalDecorators: true,
+                        emitDecoratorMetadata: true,
+                        skipLibCheck: true,
+                    },
+                    include: ['src/**/*.ts'],
+                }),
+            );
+            await writeFile(
+                join(dir, 'src', 'app.module.ts'),
+                "import { Module } from '@nestjs/common'; import { DiscoveryModule } from '@nestjs/core'; import { ConfigModule } from './vendor/fake-config.js'; import { FeatureModule } from './feature.module.js'; @Module({ imports: [DiscoveryModule, ConfigModule.forRoot({ isGlobal: true }), FeatureModule] }) export class AppModule {}\n",
+            );
+            await writeFile(
+                join(dir, 'src', 'vendor', 'fake-config.d.ts'),
+                'export declare class ConfigModule { static forRoot(options?: { isGlobal?: boolean }): unknown; }\n',
+            );
+            await writeFile(
+                join(dir, 'src', 'feature.module.ts'),
+                "import { Module } from '@nestjs/common'; import { FeatureController } from './feature.controller.js'; @Module({ controllers: [FeatureController] }) export class FeatureModule {}\n",
+            );
+            await writeFile(
+                join(dir, 'src', 'feature.controller.ts'),
+                "import { Controller } from '@nestjs/common'; import { RpcMethod } from 'nestjs-aws-blocks'; @Controller() export class FeatureController { @RpcMethod() listFeatures(): string[] { return []; } }\n",
+            );
+
+            const result = await generate(
+                {
+                    rootModule: './src/app.module.ts#AppModule',
+                    tsconfig: './tsconfig.json',
+                    output: './src/generated/nest-blocks.ts',
+                },
+                dir,
+            );
+            assert.deepEqual(result.methods, ['listFeatures']);
+            const generated = await readFile(result.output, 'utf8');
+            assert.match(generated, /FeatureController/);
+            assert.doesNotMatch(generated, /DiscoveryModule|ConfigModule/);
+        } finally {
+            await rm(dir, { recursive: true, force: true });
+        }
+    });
+
     it('discovers nested modules and writes deterministic typed manifests', async () => {
         const dir = await mkdtemp(join(tmpdir(), 'nestjs-aws-blocks-'));
         try {
