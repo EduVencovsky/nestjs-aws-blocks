@@ -58,7 +58,10 @@
     "test": "tsc -p tsconfig.test.json && node --test test-dist/*.test.js",
     "test:cdk": "tsc -p tsconfig.test.json && node --conditions=cdk --test test-dist/aws-blocks.cdk.integration.js",
     "test:package": "node scripts/package-consumer.mjs",
-    "bench": "tsc -p tsconfig.test.json && node test-dist/runtime.benchmark.js"
+    "lint:package": "publint",
+    "lint:types": "attw --pack . --profile esm-only",
+    "bench": "tsc -p tsconfig.test.json && node test-dist/runtime.benchmark.js",
+    "changeset": "changeset"
   },
   "peerDependencies": {
     "@aws-blocks/core": "^0.6.0",
@@ -74,15 +77,18 @@
     }
   },
   "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.5",
     "@aws-blocks/blocks": "^0.7.0",
     "@aws-blocks/core": "^0.6.0",
     "@biomejs/biome": "^2.5.15",
+    "@changesets/cli": "^3.1.0",
     "@nestjs/common": "^11.1.0",
     "@nestjs/core": "^11.1.0",
     "@types/node": "^22.0.0",
     "aws-cdk-lib": "2.273.0",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.15.1",
+    "publint": "^0.3.25",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2",
     "typescript": "^5.8.3",
