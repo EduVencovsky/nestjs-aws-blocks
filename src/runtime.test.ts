@@ -13,6 +13,7 @@ import {
     Injectable,
     BadRequestException,
     InternalServerErrorException,
+    Logger,
     Module,
     NotFoundException,
     type NestInterceptor,
@@ -893,6 +894,107 @@ describe('AWS Blocks handler adapter', () => {
         } finally {
             await errorDetails.close();
         }
+    });
+
+    it('logs failures through Nest Logger without arguments, bodies or headers', async () => {
+        const entries: { level: 'error' | 'warn'; message: string; stack?: string }[] = [];
+        Logger.overrideLogger({
+            log: () => undefined,
+            debug: () => undefined,
+            verbose: () => undefined,
+            fatal: () => undefined,
+            error: (message: unknown, stack?: unknown) =>
+                entries.push({
+                    level: 'error',
+                    message: String(message),
+                    stack: typeof stack === 'string' ? stack : undefined,
+                }),
+            warn: (message: unknown) => entries.push({ level: 'warn', message: String(message) }),
+        });
+        const secret = 'hunter2-secret-argument';
+        const bearer = 'Bearer super-secret-token';
+        @Controller()
+        class LoggedController {
+            @RpcMethod()
+            @UseGuards(RejectGuard)
+            login(_password: string): string {
+                return 'never';
+            }
+
+            @RpcMethod()
+            boom(_password: string): never {
+                throw new Error('boom');
+            }
+        }
+        @Module({ controllers: [LoggedController] })
+        class LoggedModule {}
+        const loggedManifest = defineRpcManifest<{
+            login: (password: string) => string;
+            boom: (password: string) => never;
+        }>({
+            version: 1,
+            methods: {
+                login: {
+                    resolveController: async () => LoggedController,
+                    methodName: 'login',
+                    parameterCount: 1,
+                    requiredArguments: 1,
+                },
+                boom: {
+                    resolveController: async () => LoggedController,
+                    methodName: 'boom',
+                    parameterCount: 1,
+                    requiredArguments: 1,
+                },
+            },
+        });
+        const logged = createNestHandlers({ manifest: loggedManifest, module: () => LoggedModule });
+        const authContext: BlocksContext = {
+            ...context,
+            request: { ...context.request, headers: new Headers({ Authorization: bearer }) },
+        };
+        try {
+            await assert.rejects(logged(authContext).login(secret) as unknown as Promise<unknown>, ApiError);
+            assert.deepEqual(
+                entries.splice(0).map((entry) => [entry.level, entry.message]),
+                [['warn', 'RPC method "login" was rejected by a guard.']],
+                'a guard rejection is logged once with the RPC method name',
+            );
+
+            await assert.rejects(logged(authContext).boom(secret) as unknown as Promise<unknown>, (error: unknown) => {
+                assert.ok(error instanceof Error && !(error instanceof ApiError));
+                return true;
+            });
+            const unhandled = entries.splice(0);
+            assert.equal(unhandled.length, 1, 'an unhandled error is logged once');
+            assert.equal(unhandled[0]?.level, 'error');
+            assert.match(unhandled[0]?.message ?? '', /boom/);
+            assert.match(unhandled[0]?.stack ?? '', /Error: boom/);
+        } finally {
+            await logged.close();
+        }
+
+        const failing = createNestHandlers({
+            manifest,
+            module: () => {
+                throw new Error('module exploded');
+            },
+        });
+        await assert.rejects(failing(context).greet('x') as unknown as Promise<unknown>, /Failed to initialize/);
+        const initFailure = entries.splice(0);
+        assert.equal(initFailure.length, 1, 'an initialization failure is logged once');
+        assert.match(initFailure[0]?.message ?? '', /Failed to initialize.*module exploded/);
+
+        const drifted = createNestHandlers({ manifest, module: () => DynamicDriftModule });
+        await assert.rejects(drifted(context).greet('no') as unknown as Promise<unknown>, /missing/);
+        await drifted.close();
+        const mismatch = entries.splice(0);
+        assert.equal(mismatch.length, 1, 'a manifest mismatch is logged once');
+        assert.match(mismatch[0]?.message ?? '', /RPC manifest mismatch|missing from the generated manifest/);
+
+        const serialized = JSON.stringify([...mismatch, ...initFailure]);
+        assert.ok(!serialized.includes(secret) && !serialized.includes('super-secret-token'));
+        Logger.overrideLogger(new Logger());
     });
 
     it('allows truthy guard results and rejects falsy ones with 403', async () => {

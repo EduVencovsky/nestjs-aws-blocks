@@ -24,6 +24,8 @@ interface NestRuntime {
     core: typeof import('@nestjs/core');
 }
 let nestRuntimePromise: Promise<NestRuntime> | undefined;
+let loadedNest: NestRuntime | undefined;
+const LOGGER_CONTEXT = 'NestjsAwsBlocks';
 
 /**
  * Loads NestJS on first use so that importing this package does not load Nest.
@@ -31,12 +33,30 @@ let nestRuntimePromise: Promise<NestRuntime> | undefined;
  */
 function loadNest(): Promise<NestRuntime> {
     nestRuntimePromise ??= Promise.all([import('@nestjs/common'), import('@nestjs/core')])
-        .then(([common, core]) => ({ common, core }))
+        .then(([common, core]) => {
+            loadedNest = { common, core };
+            return loadedNest;
+        })
         .catch((error: unknown) => {
             nestRuntimePromise = undefined;
             throw error;
         });
     return nestRuntimePromise;
+}
+
+/**
+ * Writes an adapter diagnostic through Nest's Logger. Only the message and stack are written; callers
+ * never pass RPC arguments, request bodies, headers or tokens. Nothing is written before Nest loads.
+ */
+function writeLog(level: 'error' | 'warn', message: string, stack?: string): void {
+    if (!loadedNest) return;
+    const logger = new loadedNest.common.Logger(LOGGER_CONTEXT);
+    if (level === 'error') logger.error(message, stack);
+    else logger.warn(message);
+}
+
+function describeError(error: unknown): { message: string; stack?: string } {
+    return error instanceof Error ? { message: error.message, stack: error.stack } : { message: String(error) };
 }
 
 /** Returns the AWS Blocks context passed to a Nest RPC guard or interceptor. */
@@ -49,6 +69,7 @@ export function getBlocksContext(context: ExecutionContext): BlocksContext {
 export interface CreateNestHandlersOptions<T extends Record<string, (...args: never[]) => unknown>> {
     manifest: RpcManifest<T>;
     module: () => Type<unknown> | DynamicModule | Promise<Type<unknown> | DynamicModule>;
+    /** `true` enables Nest's full default logger. By default only Nest errors and warnings are written. */
     logger?: boolean;
 }
 
@@ -162,13 +183,19 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                     })(RpcRootModule);
                     common.Global()(RpcRootModule);
                     const app = await core.NestFactory.createApplicationContext(RpcRootModule, {
-                        logger: options.logger ? undefined : false,
+                        logger: options.logger ? undefined : ['error', 'warn'],
                     });
                     await app.init();
                     return app;
                 })
                 .catch((error: unknown) => {
                     appPromise = undefined;
+                    const failure = describeError(error);
+                    writeLog(
+                        'error',
+                        `Failed to initialize the NestJS RPC application context: ${failure.message}`,
+                        failure.stack,
+                    );
                     throw new Error('Failed to initialize the NestJS RPC application context.', { cause: error });
                 });
         }
@@ -276,6 +303,8 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                 })
                 .catch((error: unknown) => {
                     controllerMapPromise = undefined;
+                    const failure = describeError(error);
+                    writeLog('error', failure.message, failure.stack);
                     throw error;
                 });
         }
@@ -365,7 +394,10 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                             };
                             const allowed = guard.canActivate(executionContext);
                             const result = isObservable(allowed) ? await lastValueFrom(allowed) : await allowed;
-                            if (!result) throw new common.ForbiddenException();
+                            if (!result) {
+                                writeLog('warn', `RPC method "${name}" was rejected by a guard.`);
+                                throw new common.ForbiddenException();
+                            }
                         }
                         const scopedPipes = await resolveRequestScoped<PipeTransform>(
                             applicationConfig.getGlobalRequestPipes(),
@@ -490,6 +522,11 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                             const status = exception.getStatus();
                             // Server error details can leak internals, so the client gets a generic message and no cause.
                             if (status >= 500) {
+                                writeLog(
+                                    'error',
+                                    `RPC method "${name}" failed with HTTP ${status}: ${exception.message}`,
+                                    exception.stack,
+                                );
                                 throw new ApiError('Internal server error', status, { name: exception.name });
                             }
                             const response = exception.getResponse();
@@ -503,6 +540,8 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                                       : exception.message;
                             throw new ApiError(message, status, { name: exception.name });
                         }
+                        const failure = describeError(exception);
+                        writeLog('error', `RPC method "${name}" failed: ${failure.message}`, failure.stack);
                         throw exception;
                     }
                 },
