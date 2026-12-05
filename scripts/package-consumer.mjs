@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +17,7 @@ try {
         stdio: 'inherit',
         env: { ...process.env, npm_config_cache: path.join(temp, 'npm-cache') },
     });
-    const [packedFile] = await (await import('node:fs/promises')).readdir(tarballs);
+    const [packedFile] = await readdir(tarballs);
     const tarball = packedFile ? path.join(tarballs, packedFile) : undefined;
     assert.ok(tarball, 'npm pack did not produce a tarball');
     await writeFile(
@@ -48,6 +48,16 @@ try {
     assert.equal(packageJson.name, 'nestjs-aws-blocks');
     assert.equal(packageJson.dependencies?.typescript, undefined, 'TypeScript must stay out of adapter runtime dependencies');
     assert.doesNotMatch(await readFile(path.join(packageDir, 'dist/index.js'), 'utf8'), /generator\.js|typescript/);
+    assert.ok(packageJson.peerDependencies?.typescript, 'typescript must be declared as a peer dependency');
+    assert.equal(packageJson.peerDependenciesMeta?.typescript?.optional, true, 'typescript peer must be optional');
+    for (const file of await readdir(path.join(packageDir, 'dist'))) {
+        if (!file.endsWith('.js')) continue;
+        assert.doesNotMatch(
+            await readFile(path.join(packageDir, 'dist', file), 'utf8'),
+            /sourceMappingURL/,
+            `dist/${file} references a source map that is not published`,
+        );
+    }
     assert.ok(await readFile(path.join(packageDir, 'docs', 'limitations.md'), 'utf8'));
     assert.ok(await readFile(path.join(packageDir, 'SECURITY.md'), 'utf8'));
     await writeFile(

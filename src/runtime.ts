@@ -1,21 +1,15 @@
 import { ApiError, type ApiHandler } from '@aws-blocks/core';
-import type { INestApplicationContext } from '@nestjs/common';
-import {
-    type ArgumentMetadata,
-    type ArgumentsHost,
-    type DynamicModule,
-    type ExceptionFilter,
-    type ExecutionContext,
-    ForbiddenException,
-    Global,
-    HttpException,
-    Module,
-    type NestInterceptor,
-    Scope as NestScope,
-    type PipeTransform,
-    type Type,
+import type {
+    ArgumentMetadata,
+    ArgumentsHost,
+    DynamicModule,
+    ExceptionFilter,
+    ExecutionContext,
+    INestApplicationContext,
+    NestInterceptor,
+    PipeTransform,
+    Type,
 } from '@nestjs/common';
-import { ContextIdFactory, DiscoveryModule, DiscoveryService, NestFactory, REQUEST } from '@nestjs/core';
 import { defer, from, isObservable, lastValueFrom, of } from 'rxjs';
 import { switchMap } from 'rxjs/operators';
 import { getRpcContextParameters, getRpcMethodMetadata } from './decorators.js';
@@ -24,6 +18,26 @@ import { BLOCKS_RPC_CONTEXT, type BlocksContext, type RpcManifest } from './type
 
 const blocksContexts = new WeakMap<ExecutionContext, BlocksContext>();
 type AnyMethod = (...args: never[]) => unknown;
+
+interface NestRuntime {
+    common: typeof import('@nestjs/common');
+    core: typeof import('@nestjs/core');
+}
+let nestRuntimePromise: Promise<NestRuntime> | undefined;
+
+/**
+ * Loads NestJS on first use so that importing this package does not load Nest.
+ * The promise is cached; a failed load is retried on the next call.
+ */
+function loadNest(): Promise<NestRuntime> {
+    nestRuntimePromise ??= Promise.all([import('@nestjs/common'), import('@nestjs/core')])
+        .then(([common, core]) => ({ common, core }))
+        .catch((error: unknown) => {
+            nestRuntimePromise = undefined;
+            throw error;
+        });
+    return nestRuntimePromise;
+}
 
 /** Returns the AWS Blocks context passed to a Nest RPC guard or interceptor. */
 export function getBlocksContext(context: ExecutionContext): BlocksContext {
@@ -128,22 +142,23 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
         if (!appPromise) {
             appPromise = Promise.resolve()
                 .then(async () => {
+                    const { common, core } = await loadNest();
                     const root = await options.module();
                     class RpcRootModule {}
-                    Module({
-                        imports: [root, DiscoveryModule],
+                    common.Module({
+                        imports: [root, core.DiscoveryModule],
                         providers: [
                             {
                                 provide: BLOCKS_RPC_CONTEXT,
-                                scope: NestScope.REQUEST,
-                                inject: [REQUEST],
+                                scope: common.Scope.REQUEST,
+                                inject: [core.REQUEST],
                                 useFactory: (request: { blocksContext: BlocksContext }) => request.blocksContext,
                             },
                         ],
                         exports: [BLOCKS_RPC_CONTEXT],
                     })(RpcRootModule);
-                    Global()(RpcRootModule);
-                    const app = await NestFactory.createApplicationContext(RpcRootModule, {
+                    common.Global()(RpcRootModule);
+                    const app = await core.NestFactory.createApplicationContext(RpcRootModule, {
                         logger: options.logger ? undefined : false,
                     });
                     await app.init();
@@ -161,7 +176,8 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
         if (!controllerMapPromise) {
             controllerMapPromise = getApp()
                 .then(async (app) => {
-                    const discovery = app.get(DiscoveryService, { strict: false });
+                    const { core } = await loadNest();
+                    const discovery = app.get(core.DiscoveryService, { strict: false });
                     const found = new Map<Type<unknown>, Type<unknown>>();
                     for (const wrapper of discovery.getControllers()) {
                         if (!wrapper.metatype) continue;
@@ -266,11 +282,12 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
             Object.defineProperty(methods, name, {
                 enumerable: true,
                 value: async (...clientArgs: unknown[]) => {
+                    const { common, core } = await loadNest();
                     const app = await getApp();
                     const controllers = await getControllers();
                     const token = await descriptor.resolveController();
                     if (!controllers.has(token)) throw new Error(`RPC controller "${token.name}" was not found.`);
-                    const contextId = ContextIdFactory.create();
+                    const contextId = core.ContextIdFactory.create();
                     const requestScope = {
                         blocksContext: context,
                         request: context.request,
@@ -329,7 +346,7 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                             };
                             const allowed = guard.canActivate(executionContext);
                             const result = isObservable(allowed) ? await lastValueFrom(allowed) : await allowed;
-                            if (result !== true) throw new ForbiddenException();
+                            if (result !== true) throw new common.ForbiddenException();
                         }
                         const scopedPipeTokens = applicationConfig
                             .getGlobalRequestPipes()
@@ -448,7 +465,7 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                             const result = isObservable(handled) ? await lastValueFrom(handled) : await handled;
                             if (result !== undefined) return result;
                         }
-                        if (exception instanceof HttpException) {
+                        if (exception instanceof common.HttpException) {
                             const status = exception.getStatus();
                             const response = exception.getResponse();
                             const message =
