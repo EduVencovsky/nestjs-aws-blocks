@@ -1,9 +1,12 @@
 export type { RpcMethodMetadata, RpcMethodOptions } from './decorators.js';
 export {
+    getRpcArgPipes,
     getRpcContextParameters,
     getRpcMethodMetadata,
+    RPC_ARG_PIPES,
     RPC_CONTEXT_PARAMS,
     RPC_METHOD_METADATA,
+    RpcArg,
     RpcContext,
     RpcMethod,
 } from './decorators.js';

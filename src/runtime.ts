@@ -12,7 +12,7 @@ import type {
 } from '@nestjs/common';
 import { defer, from, isObservable, lastValueFrom, of } from 'rxjs';
 import { switchMap } from 'rxjs/operators';
-import { getRpcContextParameters, getRpcMethodMetadata, isReservedRpcName } from './decorators.js';
+import { getRpcArgPipes, getRpcContextParameters, getRpcMethodMetadata, isReservedRpcName } from './decorators.js';
 import { getApplicationConfig } from './nest-compat.js';
 import { BLOCKS_RPC_CONTEXT, type BlocksContext, type RpcManifest } from './types.js';
 
@@ -452,6 +452,17 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                             (Reflect.getMetadata('design:paramtypes', token.prototype, descriptor.methodName) as
                                 | readonly unknown[]
                                 | undefined) ?? [];
+                        const argumentPipes = new Map<number, PipeTransform[]>();
+                        for (const [index, entries] of getRpcArgPipes(method as AnyMethod)) {
+                            argumentPipes.set(
+                                index,
+                                await Promise.all(
+                                    entries.map((pipe) =>
+                                        typeof pipe === 'function' ? resolveInHost(pipe as Type<PipeTransform>) : pipe,
+                                    ),
+                                ),
+                            );
+                        }
                         const invoke = async (): Promise<unknown> => {
                             for (let index = 0; index < args.length; index++) {
                                 if (contextPositions.includes(index)) continue;
@@ -464,6 +475,9 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                                     data: undefined,
                                 };
                                 for (const pipe of pipes) args[index] = await pipe.transform(args[index], metadata);
+                                for (const pipe of argumentPipes.get(index) ?? []) {
+                                    args[index] = await pipe.transform(args[index], metadata);
+                                }
                             }
                             const result = await method.apply(controllerInstance, args);
                             return isObservable(result) ? await lastValueFrom(result) : result;

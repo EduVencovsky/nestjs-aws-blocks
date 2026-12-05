@@ -1,8 +1,10 @@
 import 'reflect-metadata';
+import type { PipeTransform, Type } from '@nestjs/common';
 import type { BlocksContext } from './types.js';
 
 export const RPC_METHOD_METADATA = Symbol.for('nestjs-aws-blocks:rpc-method');
 export const RPC_CONTEXT_PARAMS = Symbol.for('nestjs-aws-blocks:rpc-context-params');
+export const RPC_ARG_PIPES = Symbol.for('nestjs-aws-blocks:rpc-arg-pipes');
 
 export interface RpcMethodOptions {
     name?: string;
@@ -69,6 +71,35 @@ export function RpcContext(): ParameterDecorator {
         const indices = Reflect.getMetadata(RPC_CONTEXT_PARAMS, fn) as number[] | undefined;
         Reflect.defineMetadata(RPC_CONTEXT_PARAMS, [...(indices ?? []), parameterIndex], fn);
     };
+}
+
+/**
+ * Runs pipes on one RPC argument, after the global, controller and method pipes. Pipes can be classes or
+ * instances. Class pipes are resolved from the controller's host module, so list them in its providers.
+ */
+export function RpcArg(...pipes: (Type<PipeTransform> | PipeTransform)[]): ParameterDecorator {
+    return (target, propertyKey, parameterIndex) => {
+        if (propertyKey === undefined) throw new TypeError('@RpcArg() is only supported on methods.');
+        const candidate = (target as Record<string | symbol, unknown>)[propertyKey];
+        if (typeof candidate !== 'function') throw new TypeError('@RpcArg() must decorate a method parameter.');
+        const fn = candidate;
+        const existing = Reflect.getMetadata(RPC_ARG_PIPES, fn) as
+            | Map<number, readonly (Type<PipeTransform> | PipeTransform)[]>
+            | undefined;
+        const pipesByIndex = new Map(existing ?? []);
+        pipesByIndex.set(parameterIndex, [...(pipesByIndex.get(parameterIndex) ?? []), ...pipes]);
+        Reflect.defineMetadata(RPC_ARG_PIPES, pipesByIndex, fn);
+    };
+}
+
+export function getRpcArgPipes(
+    handler: AnyMethod,
+): ReadonlyMap<number, readonly (Type<PipeTransform> | PipeTransform)[]> {
+    return (
+        (Reflect.getMetadata(RPC_ARG_PIPES, handler) as
+            | Map<number, readonly (Type<PipeTransform> | PipeTransform)[]>
+            | undefined) ?? new Map()
+    );
 }
 
 export function getRpcMethodMetadata(handler: AnyMethod): RpcMethodMetadata | undefined {

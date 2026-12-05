@@ -16,6 +16,7 @@ import {
     InternalServerErrorException,
     Logger,
     Module,
+    ParseIntPipe,
     NotFoundException,
     type NestInterceptor,
     type PipeTransform,
@@ -30,7 +31,7 @@ import {
 import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR, APP_PIPE, BaseExceptionFilter } from '@nestjs/core';
 import { of } from 'rxjs';
 import { map } from 'rxjs/operators';
-import { RpcContext, RpcMethod } from './decorators.js';
+import { RpcArg, RpcContext, RpcMethod } from './decorators.js';
 import { defineRpcManifest } from './manifest.js';
 import { createNestHandlers } from './runtime.js';
 import { BLOCKS_RPC_CONTEXT, type BlocksContext } from './types.js';
@@ -1122,6 +1123,55 @@ describe('AWS Blocks handler adapter', () => {
             );
         } finally {
             await split.close();
+        }
+    });
+
+    it('runs per-parameter pipes for one argument, by class or instance', async () => {
+        @Controller()
+        class ArgPipeController {
+            @RpcMethod()
+            pick(@RpcArg(ParseIntPipe) id: number, label: string): string {
+                return `${typeof id}:${id}:${label}`;
+            }
+
+            @RpcMethod()
+            pickInstance(@RpcArg(new ParseIntPipe()) id: number): string {
+                return `${typeof id}:${id}`;
+            }
+        }
+        @Module({ controllers: [ArgPipeController], providers: [ParseIntPipe] })
+        class ArgPipeModule {}
+        const argManifest = defineRpcManifest<{
+            pick: (id: string, label: string) => string;
+            pickInstance: (id: string) => string;
+        }>({
+            version: 1,
+            methods: {
+                pick: {
+                    resolveController: async () => ArgPipeController,
+                    methodName: 'pick',
+                    parameterCount: 2,
+                    requiredArguments: 2,
+                },
+                pickInstance: {
+                    resolveController: async () => ArgPipeController,
+                    methodName: 'pickInstance',
+                    parameterCount: 1,
+                    requiredArguments: 1,
+                },
+            },
+        });
+        const argPipes = createNestHandlers({ manifest: argManifest, module: () => ArgPipeModule });
+        try {
+            const client = argPipes(context);
+            assert.equal(await client.pick('5', '05'), 'number:5:05', 'only the decorated argument is converted');
+            assert.equal(await client.pickInstance('7'), 'number:7');
+            await assert.rejects(
+                client.pick('abc', 'x') as unknown as Promise<unknown>,
+                (error: unknown) => error instanceof ApiError && error.status === 400,
+            );
+        } finally {
+            await argPipes.close();
         }
     });
 
