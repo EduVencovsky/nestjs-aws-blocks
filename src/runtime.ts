@@ -354,7 +354,7 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                             };
                             const allowed = guard.canActivate(executionContext);
                             const result = isObservable(allowed) ? await lastValueFrom(allowed) : await allowed;
-                            if (result !== true) throw new common.ForbiddenException();
+                            if (!result) throw new common.ForbiddenException();
                         }
                         const scopedPipeTokens = applicationConfig
                             .getGlobalRequestPipes()

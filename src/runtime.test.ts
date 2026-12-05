@@ -538,6 +538,54 @@ describe('AWS Blocks handler adapter', () => {
         );
     });
 
+    it('allows truthy guard results and rejects falsy ones with 403', async () => {
+        @Injectable()
+        class ToggleGuard implements CanActivate {
+            static result: unknown = true;
+            canActivate(): boolean {
+                return ToggleGuard.result as boolean;
+            }
+        }
+        @Controller()
+        class ToggleController {
+            @RpcMethod()
+            @UseGuards(ToggleGuard)
+            guarded(): string {
+                return 'allowed';
+            }
+        }
+        @Module({ controllers: [ToggleController], providers: [ToggleGuard] })
+        class ToggleModule {}
+        const toggleManifest = defineRpcManifest<{ guarded: () => string }>({
+            version: 1,
+            methods: {
+                guarded: {
+                    resolveController: async () => ToggleController,
+                    methodName: 'guarded',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+            },
+        });
+        const toggle = createNestHandlers({ manifest: toggleManifest, module: () => ToggleModule });
+        try {
+            for (const value of [1, 'ok', {}]) {
+                ToggleGuard.result = value;
+                assert.equal(await toggle(context).guarded(), 'allowed', `truthy guard result ${String(value)}`);
+            }
+            for (const value of [false, 0, null, undefined, '']) {
+                ToggleGuard.result = value;
+                await assert.rejects(
+                    toggle(context).guarded() as unknown as Promise<unknown>,
+                    (error: unknown) => error instanceof ApiError && error.status === 403,
+                    `falsy guard result ${String(value)}`,
+                );
+            }
+        } finally {
+            await toggle.close();
+        }
+    });
+
     it('fails loudly when decorator metadata is missing for a method with parameters', async () => {
         const seenMetatypes: unknown[] = [];
         @Injectable()
