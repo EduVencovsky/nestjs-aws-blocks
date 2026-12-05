@@ -11,6 +11,8 @@ import {
     type ExecutionContext,
     Inject,
     Injectable,
+    BadRequestException,
+    InternalServerErrorException,
     Module,
     NotFoundException,
     type NestInterceptor,
@@ -835,6 +837,61 @@ describe('AWS Blocks handler adapter', () => {
             assert.equal(constructed, 1);
         } finally {
             await counted.close();
+        }
+    });
+
+    it('hides server error details and HttpException causes from RPC clients', async () => {
+        @Controller()
+        class ErrorDetailController {
+            @RpcMethod()
+            failInternal(): never {
+                throw new InternalServerErrorException('db detail: password=secret');
+            }
+
+            @RpcMethod()
+            failBadRequest(): never {
+                throw new BadRequestException('x');
+            }
+        }
+        @Module({ controllers: [ErrorDetailController] })
+        class ErrorDetailModule {}
+        const errorManifest = defineRpcManifest<{ failInternal: () => unknown; failBadRequest: () => unknown }>({
+            version: 1,
+            methods: {
+                failInternal: {
+                    resolveController: async () => ErrorDetailController,
+                    methodName: 'failInternal',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+                failBadRequest: {
+                    resolveController: async () => ErrorDetailController,
+                    methodName: 'failBadRequest',
+                    parameterCount: 0,
+                    requiredArguments: 0,
+                },
+            },
+        });
+        const errorDetails = createNestHandlers({ manifest: errorManifest, module: () => ErrorDetailModule });
+        try {
+            const client = errorDetails(context);
+            await assert.rejects(client.failInternal() as Promise<unknown>, (error: unknown) => {
+                assert.ok(error instanceof ApiError);
+                assert.equal(error.status, 500);
+                assert.equal(error.message, 'Internal server error');
+                assert.equal(error.cause, undefined, 'the HttpException must not be attached to the RPC error');
+                assert.ok(!error.message.includes('db detail'));
+                return true;
+            });
+            await assert.rejects(client.failBadRequest() as Promise<unknown>, (error: unknown) => {
+                assert.ok(error instanceof ApiError);
+                assert.equal(error.status, 400);
+                assert.equal(error.message, 'x');
+                assert.equal(error.cause, undefined);
+                return true;
+            });
+        } finally {
+            await errorDetails.close();
         }
     });
 

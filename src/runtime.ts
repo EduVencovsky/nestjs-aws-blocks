@@ -488,6 +488,10 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                         }
                         if (exception instanceof common.HttpException) {
                             const status = exception.getStatus();
+                            // Server error details can leak internals, so the client gets a generic message and no cause.
+                            if (status >= 500) {
+                                throw new ApiError('Internal server error', status, { name: exception.name });
+                            }
                             const response = exception.getResponse();
                             const message =
                                 typeof response === 'string'
@@ -497,7 +501,7 @@ export function createNestHandlers<T extends Record<string, (...args: never[]) =
                                           ? response.message.join(', ')
                                           : String(response.message)
                                       : exception.message;
-                            throw new ApiError(message, status, { name: exception.name, cause: exception });
+                            throw new ApiError(message, status, { name: exception.name });
                         }
                         throw exception;
                     }
