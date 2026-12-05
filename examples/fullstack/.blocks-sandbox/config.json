@@ -1,0 +1,4 @@
+{
+  "apiUrl": "http://localhost:50876/aws-blocks/api",
+  "environment": "local"
+}

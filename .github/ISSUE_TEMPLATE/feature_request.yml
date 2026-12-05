@@ -1,0 +1,15 @@
+name: Feature request
+description: Propose a capability for an RPC based NestJS application.
+body:
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use case
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+    validations:
+      required: true

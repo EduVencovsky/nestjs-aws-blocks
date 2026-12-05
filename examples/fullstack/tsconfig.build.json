@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": ".build",
+    "declarationMap": false,
+    "paths": {
+      "nestjs-aws-blocks": ["node_modules/nestjs-aws-blocks/dist/index.d.ts"],
+      "nestjs-aws-blocks/manifest": ["node_modules/nestjs-aws-blocks/dist/manifest.d.ts"],
+      "aws-blocks": ["aws-blocks/index.ts"]
+    }
+  },
+  "include": ["aws-blocks/**/*.ts", "src/**/*.ts"],
+  "exclude": ["src/**/*.test.ts"]
+}

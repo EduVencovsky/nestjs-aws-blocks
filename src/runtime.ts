@@ -1,0 +1,479 @@
+import { ApiError, type ApiHandler } from '@aws-blocks/core';
+import type { INestApplicationContext } from '@nestjs/common';
+import {
+    type ArgumentMetadata,
+    type ArgumentsHost,
+    type DynamicModule,
+    type ExceptionFilter,
+    type ExecutionContext,
+    ForbiddenException,
+    Global,
+    HttpException,
+    Module,
+    type NestInterceptor,
+    Scope as NestScope,
+    type PipeTransform,
+    type Type,
+} from '@nestjs/common';
+import { ContextIdFactory, DiscoveryModule, DiscoveryService, NestFactory, REQUEST } from '@nestjs/core';
+import { defer, from, isObservable, lastValueFrom, of } from 'rxjs';
+import { switchMap } from 'rxjs/operators';
+import { getRpcContextParameters, getRpcMethodMetadata } from './decorators.js';
+import { getApplicationConfig } from './nest-compat.js';
+import { BLOCKS_RPC_CONTEXT, type BlocksContext, type RpcManifest } from './types.js';
+
+const blocksContexts = new WeakMap<ExecutionContext, BlocksContext>();
+type AnyMethod = (...args: never[]) => unknown;
+
+/** Returns the AWS Blocks context passed to a Nest RPC guard or interceptor. */
+export function getBlocksContext(context: ExecutionContext): BlocksContext {
+    const blocksContext = blocksContexts.get(context);
+    if (!blocksContext) throw new TypeError('ExecutionContext was not created by nestjs-aws-blocks.');
+    return blocksContext;
+}
+
+export interface CreateNestHandlersOptions<T extends Record<string, (...args: never[]) => unknown>> {
+    manifest: RpcManifest<T>;
+    module: () => Type<unknown> | DynamicModule | Promise<Type<unknown> | DynamicModule>;
+    logger?: boolean;
+}
+
+export type NestHandlerFactory<T extends Record<string, (...args: never[]) => unknown>> = ApiHandler<T> & {
+    /** Closes the lazily created Nest context and permits a later invocation to initialize a fresh one. */
+    close(): Promise<void>;
+};
+
+class RpcExecutionContext implements ExecutionContext {
+    constructor(
+        private readonly controller: Type<unknown>,
+        private readonly handler: AnyMethod,
+        private readonly args: readonly unknown[],
+        private readonly blocksContext: BlocksContext,
+        private readonly rpcName: string,
+    ) {}
+    getClass<T = unknown>(): Type<T> {
+        return this.controller as Type<T>;
+    }
+    getHandler(): AnyMethod {
+        return this.handler;
+    }
+    getType<TContext extends string = 'rpc'>(): TContext {
+        return 'rpc' as TContext;
+    }
+    getArgs<T extends readonly unknown[] = readonly unknown[]>(): T {
+        return this.args as T;
+    }
+    getArgByIndex<T = unknown>(index: number): T {
+        return this.args[index] as T;
+    }
+    switchToRpc() {
+        return {
+            getData: <T = unknown>() => this.args as T,
+            getContext: <T = unknown>() => this.blocksContext as T,
+        };
+    }
+    switchToHttp(): ReturnType<ArgumentsHost['switchToHttp']> {
+        throw new Error('HTTP arguments are unavailable for an RPC execution context.');
+    }
+    switchToWs(): ReturnType<ArgumentsHost['switchToWs']> {
+        throw new Error('WebSocket arguments are unavailable for an RPC execution context.');
+    }
+    getRpcMethodName(): string {
+        return this.rpcName;
+    }
+}
+
+/** Creates a synchronous AWS Blocks handler factory; Nest starts on first RPC call. */
+export function createNestHandlers<T extends Record<string, (...args: never[]) => unknown>>(
+    options: CreateNestHandlersOptions<T>,
+): NestHandlerFactory<T> {
+    const manifest = options?.manifest;
+    if (manifest?.version !== 1 || !manifest.methods || typeof manifest.methods !== 'object') {
+        throw new TypeError('Unsupported RPC manifest; expected manifest version 1 with a methods object.');
+    }
+    for (const [name, descriptor] of Object.entries(manifest.methods)) {
+        if (!descriptor || typeof descriptor !== 'object') {
+            throw new TypeError(`Invalid RPC manifest entry "${name}": expected an object descriptor.`);
+        }
+        const positions = descriptor.contextParameters ?? [];
+        if (
+            !Number.isInteger(descriptor.parameterCount) ||
+            descriptor.parameterCount < 0 ||
+            !Number.isInteger(descriptor.requiredArguments) ||
+            descriptor.requiredArguments < 0 ||
+            !Array.isArray(positions) ||
+            descriptor.requiredArguments > descriptor.parameterCount - positions.length ||
+            positions.some(
+                (position, index) =>
+                    !Number.isInteger(position) ||
+                    position < 0 ||
+                    position >= descriptor.parameterCount ||
+                    (index > 0 && position <= (positions[index - 1] ?? -1)),
+            )
+        ) {
+            throw new TypeError(`Invalid RPC manifest entry "${name}": argument metadata is inconsistent.`);
+        }
+        if (
+            typeof descriptor.methodName !== 'string' ||
+            !descriptor.methodName ||
+            typeof descriptor.resolveController !== 'function'
+        ) {
+            throw new TypeError(`Invalid RPC manifest entry "${name}": controller and method resolver are required.`);
+        }
+    }
+    let appPromise: Promise<INestApplicationContext> | undefined;
+    let controllerMapPromise: Promise<Map<Type<unknown>, Type<unknown>>> | undefined;
+
+    const getApp = (): Promise<INestApplicationContext> => {
+        if (!appPromise) {
+            appPromise = Promise.resolve()
+                .then(async () => {
+                    const root = await options.module();
+                    class RpcRootModule {}
+                    Module({
+                        imports: [root, DiscoveryModule],
+                        providers: [
+                            {
+                                provide: BLOCKS_RPC_CONTEXT,
+                                scope: NestScope.REQUEST,
+                                inject: [REQUEST],
+                                useFactory: (request: { blocksContext: BlocksContext }) => request.blocksContext,
+                            },
+                        ],
+                        exports: [BLOCKS_RPC_CONTEXT],
+                    })(RpcRootModule);
+                    Global()(RpcRootModule);
+                    const app = await NestFactory.createApplicationContext(RpcRootModule, {
+                        logger: options.logger ? undefined : false,
+                    });
+                    await app.init();
+                    return app;
+                })
+                .catch((error: unknown) => {
+                    appPromise = undefined;
+                    throw new Error('Failed to initialize the NestJS RPC application context.', { cause: error });
+                });
+        }
+        return appPromise;
+    };
+
+    const getControllers = async (): Promise<Map<Type<unknown>, Type<unknown>>> => {
+        if (!controllerMapPromise) {
+            controllerMapPromise = getApp()
+                .then(async (app) => {
+                    const discovery = app.get(DiscoveryService, { strict: false });
+                    const found = new Map<Type<unknown>, Type<unknown>>();
+                    for (const wrapper of discovery.getControllers()) {
+                        if (!wrapper.metatype) continue;
+                        found.set(wrapper.metatype as Type<unknown>, wrapper.metatype as Type<unknown>);
+                    }
+                    const methodsByController = new Map<Type<unknown>, Map<string, string>>();
+                    for (const [rpcName, descriptor] of Object.entries(options.manifest.methods)) {
+                        const token = await descriptor.resolveController();
+                        if (typeof token !== 'function') {
+                            throw new Error(
+                                `RPC manifest mismatch: controller resolver for "${rpcName}" did not return a class token.`,
+                            );
+                        }
+                        const controller = found.get(token);
+                        if (!controller)
+                            throw new Error(
+                                `RPC manifest mismatch: controller "${token.name}" for "${rpcName}" was not discovered.`,
+                            );
+                        const handler = (controller.prototype as Record<string, unknown>)[descriptor.methodName];
+                        if (typeof handler !== 'function')
+                            throw new Error(
+                                `RPC manifest mismatch: ${token.name}.${descriptor.methodName} is not a runtime method.`,
+                            );
+                        const metadata = getRpcMethodMetadata(handler as AnyMethod);
+                        if (!metadata || metadata.name !== rpcName)
+                            throw new Error(
+                                `RPC manifest mismatch: ${token.name}.${descriptor.methodName} is not decorated as "${rpcName}".`,
+                            );
+                        const designParamTypes = Reflect.getMetadata(
+                            'design:paramtypes',
+                            token.prototype,
+                            descriptor.methodName,
+                        ) as unknown;
+                        if (Array.isArray(designParamTypes) && designParamTypes.length !== descriptor.parameterCount) {
+                            throw new Error(
+                                `RPC manifest mismatch: ${token.name}.${descriptor.methodName} now has ${designParamTypes.length} parameter(s), but the manifest records ${descriptor.parameterCount}; regenerate the manifest.`,
+                            );
+                        }
+                        const contextParameters = getRpcContextParameters(handler as AnyMethod);
+                        if (JSON.stringify(contextParameters) !== JSON.stringify(descriptor.contextParameters ?? [])) {
+                            throw new Error(
+                                `RPC manifest mismatch: @RpcContext() positions changed for ${token.name}.${descriptor.methodName}; regenerate the manifest.`,
+                            );
+                        }
+                        const methods = methodsByController.get(token) ?? new Map<string, string>();
+                        if (methods.has(descriptor.methodName)) {
+                            throw new Error(
+                                `RPC manifest mismatch: ${token.name}.${descriptor.methodName} is registered more than once.`,
+                            );
+                        }
+                        methods.set(descriptor.methodName, rpcName);
+                        methodsByController.set(token, methods);
+                    }
+
+                    const publicMethods = new Map<string, { controller: Type<unknown>; method: string }>();
+                    for (const controller of found.keys()) {
+                        const visited = new Set<string>();
+                        let prototype: object | null = controller.prototype;
+                        while (prototype && prototype !== Object.prototype) {
+                            for (const methodName of Object.getOwnPropertyNames(prototype)) {
+                                if (methodName === 'constructor' || visited.has(methodName)) continue;
+                                visited.add(methodName);
+                                const method = Object.getOwnPropertyDescriptor(prototype, methodName)?.value;
+                                if (typeof method !== 'function') continue;
+                                const metadata = getRpcMethodMetadata(method as AnyMethod);
+                                if (!metadata) continue;
+                                const manifestName = methodsByController.get(controller)?.get(methodName);
+                                if (manifestName !== metadata.name) {
+                                    throw new Error(
+                                        `RPC manifest mismatch: decorated method ${controller.name}.${methodName} ("${metadata.name}") is missing from the generated manifest; regenerate it.`,
+                                    );
+                                }
+                                const duplicate = publicMethods.get(metadata.name);
+                                if (
+                                    duplicate &&
+                                    (duplicate.controller !== controller || duplicate.method !== methodName)
+                                ) {
+                                    throw new Error(
+                                        `Duplicate RPC method: "${metadata.name}" (${duplicate.controller.name}.${duplicate.method} and ${controller.name}.${methodName}).`,
+                                    );
+                                }
+                                publicMethods.set(metadata.name, { controller, method: methodName });
+                            }
+                            prototype = Object.getPrototypeOf(prototype) as object | null;
+                        }
+                    }
+                    return found;
+                })
+                .catch((error: unknown) => {
+                    controllerMapPromise = undefined;
+                    throw error;
+                });
+        }
+        return controllerMapPromise;
+    };
+
+    const handlerFactory = (context: BlocksContext) => {
+        const methods = Object.create(null) as {
+            [K in keyof T]: (...args: Parameters<T[K]>) => ReturnType<T[K]>;
+        };
+        for (const [name, descriptor] of Object.entries(options.manifest.methods)) {
+            Object.defineProperty(methods, name, {
+                enumerable: true,
+                value: async (...clientArgs: unknown[]) => {
+                    const app = await getApp();
+                    const controllers = await getControllers();
+                    const token = await descriptor.resolveController();
+                    if (!controllers.has(token)) throw new Error(`RPC controller "${token.name}" was not found.`);
+                    const contextId = ContextIdFactory.create();
+                    const requestScope = {
+                        blocksContext: context,
+                        request: context.request,
+                        response: context.response,
+                    };
+                    app.registerRequestByContextId(requestScope, contextId);
+                    const controllerInstance = await app.resolve(token, contextId, { strict: false });
+                    const method = (controllerInstance as Record<string, (...args: unknown[]) => unknown>)[
+                        descriptor.methodName
+                    ];
+                    const contextPositions = descriptor.contextParameters ?? [];
+                    const maxClientArgs = descriptor.parameterCount - contextPositions.length;
+                    if (clientArgs.length < descriptor.requiredArguments || clientArgs.length > maxClientArgs) {
+                        throw new TypeError(
+                            `RPC method "${name}" expects ${descriptor.requiredArguments}${descriptor.requiredArguments === maxClientArgs ? '' : ` to ${maxClientArgs}`} client argument(s), received ${clientArgs.length}.`,
+                        );
+                    }
+                    const args = new Array<unknown>(descriptor.parameterCount);
+                    let clientIndex = 0;
+                    for (let index = 0; index < descriptor.parameterCount; index++) {
+                        args[index] = contextPositions.includes(index) ? context : clientArgs[clientIndex++];
+                    }
+                    const executionContext = new RpcExecutionContext(token, method, args, context, name);
+                    blocksContexts.set(executionContext, context);
+                    const applicationConfig = getApplicationConfig(app);
+                    try {
+                        const classGuards =
+                            (Reflect.getMetadata('__guards__', token) as
+                                | readonly (Type<unknown> | { canActivate: AnyMethod })[]
+                                | undefined) ?? [];
+                        const methodGuards =
+                            (Reflect.getMetadata('__guards__', method) as
+                                | readonly (Type<unknown> | { canActivate: AnyMethod })[]
+                                | undefined) ?? [];
+                        const scopedGuardTokens = applicationConfig
+                            .getGlobalRequestGuards()
+                            .map((wrapper) => wrapper.metatype as Type<unknown>);
+                        for (const guardToken of [
+                            ...applicationConfig.getGlobalGuards(),
+                            ...scopedGuardTokens,
+                            ...classGuards,
+                            ...methodGuards,
+                        ]) {
+                            const guardType =
+                                typeof guardToken === 'function'
+                                    ? (guardToken as Type<unknown>)
+                                    : (guardToken.constructor as Type<unknown>);
+                            const guard = (
+                                typeof guardToken === 'function'
+                                    ? await app.resolve(guardType, contextId, { strict: false })
+                                    : guardToken
+                            ) as {
+                                canActivate: (
+                                    context: ExecutionContext,
+                                ) => boolean | Promise<boolean> | import('rxjs').Observable<boolean>;
+                            };
+                            const allowed = guard.canActivate(executionContext);
+                            const result = isObservable(allowed) ? await lastValueFrom(allowed) : await allowed;
+                            if (result !== true) throw new ForbiddenException();
+                        }
+                        const scopedPipeTokens = applicationConfig
+                            .getGlobalRequestPipes()
+                            .map((wrapper) => wrapper.metatype as Type<PipeTransform>);
+                        const controllerPipes =
+                            (Reflect.getMetadata('__pipes__', token) as
+                                | readonly (Type<unknown> | PipeTransform)[]
+                                | undefined) ?? [];
+                        const methodPipes =
+                            (Reflect.getMetadata('__pipes__', method) as
+                                | readonly (Type<unknown> | PipeTransform)[]
+                                | undefined) ?? [];
+                        const pipes = await Promise.all(
+                            [
+                                ...applicationConfig.getGlobalPipes(),
+                                ...scopedPipeTokens,
+                                ...controllerPipes,
+                                ...methodPipes,
+                            ].map((pipe) =>
+                                typeof pipe === 'function'
+                                    ? app.resolve(pipe as Type<PipeTransform>, contextId, { strict: false })
+                                    : pipe,
+                            ),
+                        );
+                        const paramTypes =
+                            (Reflect.getMetadata('design:paramtypes', token.prototype, descriptor.methodName) as
+                                | readonly unknown[]
+                                | undefined) ?? [];
+                        const invoke = async (): Promise<unknown> => {
+                            for (let index = 0; index < args.length; index++) {
+                                if (contextPositions.includes(index)) continue;
+                                const metadata: ArgumentMetadata = {
+                                    // RPC parameters are JSON payload values. `body` activates
+                                    // Nest's ValidationPipe for class DTOs without creating an
+                                    // HTTP request/route abstraction.
+                                    type: 'body',
+                                    metatype: paramTypes[index] as Type<unknown> | undefined,
+                                    data: undefined,
+                                };
+                                for (const pipe of pipes) args[index] = await pipe.transform(args[index], metadata);
+                            }
+                            const result = await method.apply(controllerInstance, args);
+                            return isObservable(result) ? await lastValueFrom(result) : result;
+                        };
+                        const scopedInterceptorTokens = applicationConfig
+                            .getGlobalRequestInterceptors()
+                            .map((wrapper) => wrapper.metatype as Type<NestInterceptor>);
+                        const controllerInterceptors =
+                            (Reflect.getMetadata('__interceptors__', token) as
+                                | readonly (Type<unknown> | NestInterceptor)[]
+                                | undefined) ?? [];
+                        const methodInterceptors =
+                            (Reflect.getMetadata('__interceptors__', method) as
+                                | readonly (Type<unknown> | NestInterceptor)[]
+                                | undefined) ?? [];
+                        const interceptors = await Promise.all(
+                            [
+                                ...applicationConfig.getGlobalInterceptors(),
+                                ...scopedInterceptorTokens,
+                                ...controllerInterceptors,
+                                ...methodInterceptors,
+                            ].map((interceptor) =>
+                                typeof interceptor === 'function'
+                                    ? app.resolve(interceptor as Type<NestInterceptor>, contextId, { strict: false })
+                                    : interceptor,
+                            ),
+                        );
+                        const invokeWithInterceptor = async (index: number): Promise<unknown> => {
+                            if (index >= interceptors.length) return invoke();
+                            const interceptor = interceptors[index];
+                            if (!interceptor) throw new Error(`Missing interceptor at index ${index}.`);
+                            const next = {
+                                handle: () =>
+                                    defer(() => from(invokeWithInterceptor(index + 1))).pipe(
+                                        switchMap((result) => (isObservable(result) ? result : of(result))),
+                                    ),
+                            };
+                            const output = interceptor.intercept(executionContext, next);
+                            return isObservable(output) ? lastValueFrom(output) : await output;
+                        };
+                        return await invokeWithInterceptor(0);
+                    } catch (exception) {
+                        const scopedFilters = applicationConfig
+                            .getGlobalRequestFilters()
+                            .map((wrapper) => wrapper.metatype as Type<ExceptionFilter>);
+                        const methodFilters =
+                            (Reflect.getMetadata('__exceptionFilters__', method) as
+                                | readonly (Type<ExceptionFilter> | ExceptionFilter)[]
+                                | undefined) ?? [];
+                        const classFilters =
+                            (Reflect.getMetadata('__exceptionFilters__', token) as
+                                | readonly (Type<ExceptionFilter> | ExceptionFilter)[]
+                                | undefined) ?? [];
+                        const filters = await Promise.all(
+                            [
+                                ...methodFilters,
+                                ...classFilters,
+                                ...scopedFilters,
+                                ...applicationConfig.getGlobalFilters(),
+                            ].map((filter) =>
+                                typeof filter === 'function'
+                                    ? app.resolve(filter as Type<ExceptionFilter>, contextId, { strict: false })
+                                    : filter,
+                            ),
+                        );
+                        for (const filter of filters) {
+                            const filterType = filter.constructor as Type<ExceptionFilter>;
+                            const caughtTypes = Reflect.getMetadata('__filterCatchExceptions__', filterType) as
+                                | readonly (new (
+                                      ...args: never[]
+                                  ) => Error)[]
+                                | undefined;
+                            if (caughtTypes?.length && !caughtTypes.some((errorType) => exception instanceof errorType))
+                                continue;
+                            const handled = filter.catch(exception, executionContext);
+                            const result = isObservable(handled) ? await lastValueFrom(handled) : await handled;
+                            if (result !== undefined) return result;
+                        }
+                        if (exception instanceof HttpException) {
+                            const status = exception.getStatus();
+                            const response = exception.getResponse();
+                            const message =
+                                typeof response === 'string'
+                                    ? response
+                                    : typeof response === 'object' && response !== null && 'message' in response
+                                      ? Array.isArray(response.message)
+                                          ? response.message.join(', ')
+                                          : String(response.message)
+                                      : exception.message;
+                            throw new ApiError(message, status, { name: exception.name, cause: exception });
+                        }
+                        throw exception;
+                    }
+                },
+            });
+        }
+        return methods;
+    };
+    const close = async (): Promise<void> => {
+        const app = appPromise ? await appPromise.catch(() => undefined) : undefined;
+        appPromise = undefined;
+        controllerMapPromise = undefined;
+        if (app) await app.close();
+    };
+    Object.defineProperty(handlerFactory, 'close', { value: close, enumerable: false });
+    return handlerFactory as NestHandlerFactory<T>;
+}

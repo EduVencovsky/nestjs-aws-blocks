@@ -1,0 +1,591 @@
+import 'reflect-metadata';
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { ApiError, ApiNamespace, Scope } from '@aws-blocks/core';
+import {
+    type CanActivate,
+    Controller,
+    type ExceptionFilter,
+    Catch,
+    type ExecutionContext,
+    Inject,
+    Injectable,
+    Module,
+    type NestInterceptor,
+    type PipeTransform,
+    Scope as ProviderScope,
+    UseGuards,
+    UseFilters,
+    UseInterceptors,
+    UsePipes,
+} from '@nestjs/common';
+import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR, APP_PIPE } from '@nestjs/core';
+import { of } from 'rxjs';
+import { map } from 'rxjs/operators';
+import { RpcContext, RpcMethod } from './decorators.js';
+import { defineRpcManifest } from './manifest.js';
+import { createNestHandlers } from './runtime.js';
+import { BLOCKS_RPC_CONTEXT, type BlocksContext } from './types.js';
+
+@Injectable()
+class GreetingService {
+    static writes = 0;
+    greet(name: string): string {
+        return `hello ${name}`;
+    }
+    write(): string {
+        GreetingService.writes++;
+        return 'written';
+    }
+}
+
+@Injectable()
+class RejectGuard implements CanActivate {
+    canActivate(_context: ExecutionContext): boolean {
+        return false;
+    }
+}
+
+@Injectable()
+class PassingGuard implements CanActivate {
+    static readonly trace: string[] = [];
+
+    canActivate(): boolean {
+        PassingGuard.trace.push('passing');
+        return true;
+    }
+}
+
+@Injectable()
+class ObservableGuard implements CanActivate {
+    static readonly trace: string[] = [];
+
+    canActivate(): import('rxjs').Observable<boolean> {
+        ObservableGuard.trace.push('observable');
+        return of(true);
+    }
+}
+
+class HandlerFailure extends Error {}
+class GlobalFailure extends Error {}
+class ControllerFailure extends Error {}
+
+@Catch(HandlerFailure)
+@Injectable()
+class RpcFailureFilter implements ExceptionFilter {
+    catch(exception: HandlerFailure) {
+        return { handled: true, message: exception.message };
+    }
+}
+
+@Catch(GlobalFailure)
+@Injectable()
+class GlobalRpcFailureFilter implements ExceptionFilter {
+    catch(exception: GlobalFailure) {
+        return { global: true, message: exception.message };
+    }
+}
+
+@Catch(ControllerFailure)
+@Injectable()
+class ControllerRpcFailureFilter implements ExceptionFilter {
+    catch(exception: ControllerFailure) {
+        return { controller: true, message: exception.message };
+    }
+}
+
+@Injectable()
+class ControllerPipe implements PipeTransform {
+    static calls = 0;
+
+    transform(value: unknown): unknown {
+        ControllerPipe.calls++;
+        return value;
+    }
+}
+
+@Injectable()
+class ControllerInterceptor implements NestInterceptor {
+    static calls = 0;
+
+    intercept(_context: ExecutionContext, next: { handle(): import('rxjs').Observable<unknown> }) {
+        ControllerInterceptor.calls++;
+        return next.handle();
+    }
+}
+
+@Injectable()
+class GlobalPipe implements PipeTransform {
+    static calls = 0;
+
+    transform(value: unknown): unknown {
+        GlobalPipe.calls++;
+        return value;
+    }
+}
+
+@Injectable()
+class GlobalInterceptor implements NestInterceptor {
+    static calls = 0;
+
+    intercept(_context: ExecutionContext, next: { handle(): import('rxjs').Observable<unknown> }) {
+        GlobalInterceptor.calls++;
+        return next.handle();
+    }
+}
+
+@Injectable()
+class GlobalRpcGuard implements CanActivate {
+    static calls = 0;
+    canActivate(context: ExecutionContext): boolean {
+        assert.equal(context.getType(), 'rpc');
+        GlobalRpcGuard.calls++;
+        return true;
+    }
+}
+
+@Injectable({ scope: ProviderScope.REQUEST })
+class RequestDataService {
+    constructor(@Inject(BLOCKS_RPC_CONTEXT) private readonly context: BlocksContext) {}
+    requestUrl(): string {
+        return this.context.request.url.toString();
+    }
+}
+
+@Injectable()
+class UppercasePipe implements PipeTransform {
+    transform(value: unknown): unknown {
+        return String(value).toUpperCase();
+    }
+}
+
+@Injectable()
+class PrefixInterceptor implements NestInterceptor {
+    intercept(_context: ExecutionContext, next: { handle(): import('rxjs').Observable<unknown> }) {
+        return next.handle().pipe(map((value) => `wrapped:${String(value)}`));
+    }
+}
+
+@Controller()
+@UseGuards(PassingGuard)
+@UsePipes(ControllerPipe)
+@UseInterceptors(ControllerInterceptor)
+@UseFilters(ControllerRpcFailureFilter)
+class GreetingController {
+    constructor(
+        private readonly service: GreetingService,
+        private readonly requestData: RequestDataService,
+    ) {}
+
+    @RpcMethod()
+    greet(name: string): string {
+        return this.service.greet(name);
+    }
+
+    @RpcMethod('requestUrl')
+    url(@RpcContext() context: BlocksContext): string {
+        return context.request.url.toString();
+    }
+
+    @RpcMethod()
+    middleContext(id: string, @RpcContext() context: BlocksContext, suffix: string): string {
+        return `${id}:${context.request.url.hostname}:${suffix}`;
+    }
+
+    @RpcMethod()
+    @UseGuards(RejectGuard)
+    write(): string {
+        return this.service.write();
+    }
+
+    @RpcMethod()
+    contextUrl(): string {
+        return this.requestData.requestUrl();
+    }
+
+    @RpcMethod()
+    optionalContext(@RpcContext() context: BlocksContext, suffix = 'default'): string {
+        return `${context.request.url.hostname}:${suffix}`;
+    }
+
+    @RpcMethod()
+    @UsePipes(UppercasePipe)
+    @UseInterceptors(PrefixInterceptor)
+    transform(value: string): string {
+        return value;
+    }
+
+    @RpcMethod()
+    stream(): import('rxjs').Observable<string> {
+        return of('emitted');
+    }
+
+    @RpcMethod()
+    @UseFilters(RpcFailureFilter)
+    failHandled(): never {
+        throw new HandlerFailure('handled');
+    }
+
+    @RpcMethod()
+    globalFail(): never {
+        throw new GlobalFailure('handled globally');
+    }
+
+    @RpcMethod()
+    controllerFail(): never {
+        throw new ControllerFailure('handled by controller filter');
+    }
+
+    @RpcMethod()
+    @UseGuards(PassingGuard, ObservableGuard)
+    observableGuarded(): string {
+        return 'observable-guarded';
+    }
+
+    hidden(): string {
+        return 'not public';
+    }
+}
+
+@Controller({ scope: ProviderScope.TRANSIENT })
+class TransientController {
+    private callCount = 0;
+
+    @RpcMethod()
+    nextCall(): number {
+        return ++this.callCount;
+    }
+}
+
+@Injectable({ scope: ProviderScope.TRANSIENT })
+class TransientService {
+    static nextInstance = 0;
+    readonly instance = ++TransientService.nextInstance;
+}
+
+@Controller({ scope: ProviderScope.REQUEST })
+class RequestScopedController {
+    constructor(private readonly transientService: TransientService) {}
+
+    @RpcMethod()
+    transientInstance(): number {
+        return this.transientService.instance;
+    }
+}
+
+@Controller()
+class RuntimeOnlyController {
+    @RpcMethod()
+    runtimeOnly(): string {
+        return 'not generated';
+    }
+}
+
+@Module({
+    controllers: [GreetingController, TransientController, RequestScopedController],
+    providers: [
+        GreetingService,
+        TransientService,
+        RejectGuard,
+        PassingGuard,
+        ObservableGuard,
+        RequestDataService,
+        UppercasePipe,
+        PrefixInterceptor,
+        RpcFailureFilter,
+        ControllerRpcFailureFilter,
+        ControllerPipe,
+        ControllerInterceptor,
+        { provide: APP_GUARD, useClass: GlobalRpcGuard },
+        { provide: APP_PIPE, useClass: GlobalPipe },
+        { provide: APP_INTERCEPTOR, useClass: GlobalInterceptor },
+        { provide: APP_FILTER, useClass: GlobalRpcFailureFilter },
+    ],
+})
+class TestModule {}
+
+@Module({ imports: [TestModule], controllers: [RuntimeOnlyController] })
+class DynamicDriftModule {}
+
+type Contract = {
+    greet: (name: string) => string;
+    requestUrl: () => string;
+    middleContext: (id: string, suffix: string) => string;
+    write: () => string;
+    contextUrl: () => string;
+    optionalContext: (suffix?: string) => string;
+    transform: (value: string) => string;
+    stream: () => string;
+    failHandled: () => { handled: true; message: string };
+    globalFail: () => { global: true; message: string };
+    controllerFail: () => { controller: true; message: string };
+    observableGuarded: () => string;
+    nextCall: () => number;
+    transientInstance: () => number;
+};
+
+const manifest = defineRpcManifest<Contract>({
+    version: 1,
+    methods: {
+        greet: {
+            resolveController: async () => GreetingController,
+            methodName: 'greet',
+            parameterCount: 1,
+            requiredArguments: 1,
+        },
+        requestUrl: {
+            resolveController: async () => GreetingController,
+            methodName: 'url',
+            contextParameters: [0],
+            parameterCount: 1,
+            requiredArguments: 0,
+        },
+        middleContext: {
+            resolveController: async () => GreetingController,
+            methodName: 'middleContext',
+            contextParameters: [1],
+            parameterCount: 3,
+            requiredArguments: 2,
+        },
+        write: {
+            resolveController: async () => GreetingController,
+            methodName: 'write',
+            parameterCount: 0,
+            requiredArguments: 0,
+        },
+        contextUrl: {
+            resolveController: async () => GreetingController,
+            methodName: 'contextUrl',
+            parameterCount: 0,
+            requiredArguments: 0,
+        },
+        optionalContext: {
+            resolveController: async () => GreetingController,
+            methodName: 'optionalContext',
+            contextParameters: [0],
+            parameterCount: 2,
+            requiredArguments: 0,
+        },
+        transform: {
+            resolveController: async () => GreetingController,
+            methodName: 'transform',
+            parameterCount: 1,
+            requiredArguments: 1,
+        },
+        stream: {
+            resolveController: async () => GreetingController,
+            methodName: 'stream',
+            parameterCount: 0,
+            requiredArguments: 0,
+        },
+        failHandled: {
+            resolveController: async () => GreetingController,
+            methodName: 'failHandled',
+            parameterCount: 0,
+            requiredArguments: 0,
+        },
+        globalFail: {
+            resolveController: async () => GreetingController,
+            methodName: 'globalFail',
+            parameterCount: 0,
+            requiredArguments: 0,
+        },
+        controllerFail: {
+            resolveController: async () => GreetingController,
+            methodName: 'controllerFail',
+            parameterCount: 0,
+            requiredArguments: 0,
+        },
+        observableGuarded: {
+            resolveController: async () => GreetingController,
+            methodName: 'observableGuarded',
+            parameterCount: 0,
+            requiredArguments: 0,
+        },
+        nextCall: {
+            resolveController: async () => TransientController,
+            methodName: 'nextCall',
+            parameterCount: 0,
+            requiredArguments: 0,
+        },
+        transientInstance: {
+            resolveController: async () => RequestScopedController,
+            methodName: 'transientInstance',
+            parameterCount: 0,
+            requiredArguments: 0,
+        },
+    },
+});
+
+const context: BlocksContext = {
+    request: {
+        headers: new Headers(),
+        body: null,
+        json: async () => ({}),
+        text: async () => '',
+        url: new URL('https://example.test/rpc'),
+        params: {},
+    },
+    response: { headers: new Headers(), status: 200, send: () => undefined },
+};
+
+describe('AWS Blocks handler adapter', () => {
+    it('rejects static RPC methods and Nest lifecycle hooks at decoration time', () => {
+        assert.throws(() => {
+            class StaticRpcController {
+                readonly instanceMarker = true;
+
+                @RpcMethod()
+                static hidden(): string {
+                    return 'hidden';
+                }
+            }
+            return StaticRpcController;
+        }, /cannot expose static method "hidden"/);
+        assert.throws(() => {
+            class LifecycleRpcController {
+                @RpcMethod()
+                onModuleInit(): void {}
+            }
+            return LifecycleRpcController;
+        }, /lifecycle hook "onModuleInit" cannot be exposed/);
+    });
+
+    it('rejects runtime-only decorated methods and invalid manifest schemas', async () => {
+        const drifted = createNestHandlers({ manifest, module: () => DynamicDriftModule });
+        await assert.rejects(
+            drifted(context).greet('no') as unknown as Promise<unknown>,
+            /decorated method RuntimeOnlyController\.runtimeOnly.*missing/,
+        );
+        await drifted.close();
+        assert.throws(
+            () =>
+                createNestHandlers({
+                    manifest: { ...manifest, version: 2 } as unknown as typeof manifest,
+                    module: () => TestModule,
+                }),
+            /Unsupported RPC manifest/,
+        );
+    });
+
+    it('uses ApiNamespace handler factory shape and lazily dispatches through Nest DI', async () => {
+        GreetingService.writes = 0;
+        TransientService.nextInstance = 0;
+        GlobalRpcGuard.calls = 0;
+        let bootstrapped = false;
+        const handler = createNestHandlers({
+            manifest,
+            module: () => {
+                bootstrapped = true;
+                return TestModule;
+            },
+        });
+        const namespace = new ApiNamespace(new Scope('test'), 'test', handler);
+        type Api = typeof namespace;
+        const typedResult: Awaited<ReturnType<Api['greet']>> = 'result';
+        void typedResult;
+        const assertTypes = (api: Api): void => {
+            // @ts-expect-error unknown RPC names are rejected at compile time
+            api.unknownMethod();
+            // @ts-expect-error required RPC arguments are preserved
+            api.greet();
+        };
+        void assertTypes;
+        if (bootstrapped) throw new Error('Nest initialized while constructing the namespace.');
+        const calls = handler(context);
+        if (bootstrapped) throw new Error('Nest initialized while registering methods.');
+        const greet = await calls.greet('Ada');
+        const url = await calls.requestUrl();
+        const middleContext = await calls.middleContext('report', 'summary');
+        const requestScopedUrl = await calls.contextUrl();
+        const optional = await calls.optionalContext();
+        const transformed = await calls.transform('hello');
+        const streamed = await calls.stream();
+        const filtered = await calls.failHandled();
+        const globallyFiltered = await calls.globalFail();
+        const controllerFiltered = await calls.controllerFail();
+        const observableGuarded = await calls.observableGuarded();
+        const transientFirst = await calls.nextCall();
+        const transientSecond = await calls.nextCall();
+        const transientProviderFirst = await calls.transientInstance();
+        const transientProviderSecond = await calls.transientInstance();
+        await assert.rejects((calls.write as unknown as () => Promise<string>)(), (error: unknown) => {
+            assert.ok(error instanceof ApiError);
+            assert.equal(error.status, 403);
+            return true;
+        });
+        assert.equal(GreetingService.writes, 0, 'guard rejection must prevent the controller method');
+        const secondContext: BlocksContext = {
+            ...context,
+            request: { ...context.request, url: new URL('https://second.test/rpc') },
+        };
+        const secondCalls = handler(secondContext);
+        const secondScopedUrl = await secondCalls.contextUrl();
+        const concurrentContexts = await Promise.all(
+            ['first.concurrent.test', 'second.concurrent.test'].map((hostname) => {
+                const requestContext: BlocksContext = {
+                    ...context,
+                    request: { ...context.request, url: new URL(`https://${hostname}/rpc`) },
+                };
+                return handler(requestContext).contextUrl();
+            }),
+        );
+        if (greet !== 'hello Ada') throw new Error(`Unexpected response: ${greet}`);
+        if (url !== 'https://example.test/rpc') throw new Error(`Unexpected context URL: ${url}`);
+        assert.equal(middleContext, 'report:example.test:summary');
+        assert.equal(requestScopedUrl, 'https://example.test/rpc');
+        assert.equal(optional, 'example.test:default');
+        assert.equal(transformed, 'wrapped:HELLO');
+        assert.equal(streamed, 'emitted', 'Observable results must resolve to their emitted RPC value');
+        assert.deepEqual(filtered, { handled: true, message: 'handled' });
+        assert.deepEqual(globallyFiltered, { global: true, message: 'handled globally' });
+        assert.deepEqual(controllerFiltered, { controller: true, message: 'handled by controller filter' });
+        assert.equal(observableGuarded, 'observable-guarded');
+        assert.deepEqual(PassingGuard.trace.slice(-2), ['passing', 'passing']);
+        assert.deepEqual(ObservableGuard.trace.slice(-1), ['observable']);
+        assert.equal(transientFirst, 1);
+        assert.equal(transientSecond, 1, 'transient controllers resolve independently for each RPC context');
+        assert.equal(transientProviderFirst, 1);
+        assert.equal(transientProviderSecond, 2, 'transient providers resolve independently in request contexts');
+        assert.equal(secondScopedUrl, 'https://second.test/rpc', 'request context must be isolated between calls');
+        assert.deepEqual(concurrentContexts, [
+            'https://first.concurrent.test/rpc',
+            'https://second.concurrent.test/rpc',
+        ]);
+        assert.ok(GlobalRpcGuard.calls >= 5, 'global guards must run for all invocations including rejected methods');
+        assert.ok(GlobalPipe.calls > 0, 'APP_PIPE must execute for RPC arguments');
+        assert.ok(GlobalInterceptor.calls > 0, 'APP_INTERCEPTOR must execute for RPC calls');
+        assert.ok(ControllerPipe.calls > 0, 'controller-level UsePipes must execute');
+        assert.ok(ControllerInterceptor.calls > 0, 'controller-level UseInterceptors must execute');
+        await handler.close();
+        assert.equal(await calls.greet('Grace'), 'hello Grace', 'a closed adapter can initialize a fresh context');
+        await handler.close();
+    });
+
+    it('shares one lazy bootstrap among concurrent first calls and isolates adapter instances', async () => {
+        let firstModuleFactoryCalls = 0;
+        let secondModuleFactoryCalls = 0;
+        const first = createNestHandlers({
+            manifest,
+            module: async () => {
+                firstModuleFactoryCalls++;
+                await new Promise((resolve) => setTimeout(resolve, 10));
+                return TestModule;
+            },
+        });
+        const second = createNestHandlers({
+            manifest,
+            module: () => {
+                secondModuleFactoryCalls++;
+                return TestModule;
+            },
+        });
+        const firstCalls = first(context);
+        const results = await Promise.all([firstCalls.greet('one'), firstCalls.greet('two')]);
+        assert.deepEqual(results, ['hello one', 'hello two']);
+        assert.equal(firstModuleFactoryCalls, 1);
+        assert.equal(await second(context).greet('separate'), 'hello separate');
+        assert.equal(secondModuleFactoryCalls, 1);
+        await Promise.all([first.close(), second.close()]);
+    });
+});

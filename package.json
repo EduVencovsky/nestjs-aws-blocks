@@ -1,0 +1,84 @@
+{
+  "name": "nestjs-aws-blocks",
+  "version": "0.1.0",
+  "description": "Use NestJS controllers, dependency injection, and RPC decorators with AWS Blocks ApiNamespace while preserving end-to-end TypeScript type safety.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "import": "./dist/config.js"
+    },
+    "./manifest": {
+      "types": "./dist/manifest.d.ts",
+      "import": "./dist/manifest.js"
+    }
+  },
+  "bin": {
+    "nestjs-aws-blocks": "./dist/cli.js"
+  },
+  "files": [
+    "dist/index.js",
+    "dist/index.d.ts",
+    "dist/config.js",
+    "dist/config.d.ts",
+    "dist/manifest.js",
+    "dist/manifest.d.ts",
+    "dist/decorators.js",
+    "dist/decorators.d.ts",
+    "dist/runtime.js",
+    "dist/runtime.d.ts",
+    "dist/nest-compat.js",
+    "dist/nest-compat.d.ts",
+    "dist/types.js",
+    "dist/types.d.ts",
+    "dist/generator.js",
+    "dist/generator.d.ts",
+    "dist/cli.js",
+    "dist/cli.d.ts",
+    "docs",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "scripts": {
+    "format:check": "biome check --formatter-enabled=true --linter-enabled=false --assist-enabled=false src",
+    "lint": "biome lint src",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "test": "tsc -p tsconfig.test.json && node --test test-dist/*.test.js",
+    "test:cdk": "tsc -p tsconfig.test.json && node --conditions=cdk --test test-dist/aws-blocks.cdk.integration.js",
+    "test:package": "node scripts/package-consumer.mjs",
+    "bench": "tsc -p tsconfig.test.json && node test-dist/runtime.benchmark.js"
+  },
+  "peerDependencies": {
+    "@aws-blocks/core": "^0.6.0",
+    "@nestjs/common": "^11.0.0",
+    "@nestjs/core": "^11.0.0",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.0"
+  },
+  "devDependencies": {
+    "@aws-blocks/blocks": "^0.7.0",
+    "@aws-blocks/core": "^0.6.0",
+    "@biomejs/biome": "^2.5.15",
+    "@nestjs/common": "^11.1.0",
+    "@nestjs/core": "^11.1.0",
+    "@types/node": "^22.0.0",
+    "class-transformer": "^0.5.1",
+    "class-validator": "^0.15.1",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "typescript": "^5.8.3",
+    "zod": "^4.6.5"
+  }
+}

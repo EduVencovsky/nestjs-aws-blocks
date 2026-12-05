@@ -1,0 +1,24 @@
+name: Bug report
+description: Report a reproducible problem with the adapter or generator.
+body:
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Node.js, NestJS, TypeScript, and AWS Blocks versions.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Include the smallest relevant module, controller, and manifest setup.
+      render: typescript
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
