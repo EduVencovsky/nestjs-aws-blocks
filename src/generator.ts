@@ -114,6 +114,11 @@ function unwrapExpression(expression: ts.Expression): ts.Expression {
     return expression;
 }
 
+/** Module metadata must be const so that its value cannot change after the decorator is evaluated. */
+function isConstDeclaration(declaration: ts.VariableDeclaration): boolean {
+    return ts.isVariableDeclarationList(declaration.parent) && (declaration.parent.flags & ts.NodeFlags.Const) !== 0;
+}
+
 function staticArray(
     checker: ts.TypeChecker,
     expression: ts.Expression,
@@ -134,7 +139,12 @@ function staticArray(
     if (!symbol || seen.has(symbol)) return [];
     seen.add(symbol);
     const declaration = symbol.valueDeclaration;
-    if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer)
+    if (
+        declaration &&
+        ts.isVariableDeclaration(declaration) &&
+        isConstDeclaration(declaration) &&
+        declaration.initializer
+    )
         return staticArray(checker, declaration.initializer, seen);
     return [];
 }
@@ -156,6 +166,7 @@ function isStaticArray(checker: ts.TypeChecker, expression: ts.Expression, seen 
     return Boolean(
         declaration &&
             ts.isVariableDeclaration(declaration) &&
+            isConstDeclaration(declaration) &&
             declaration.initializer &&
             isStaticArray(checker, declaration.initializer, seen),
     );
@@ -294,8 +305,7 @@ function staticObject(
     if (
         declaration &&
         ts.isVariableDeclaration(declaration) &&
-        ts.isVariableDeclarationList(declaration.parent) &&
-        (declaration.parent.flags & ts.NodeFlags.Const) !== 0 &&
+        isConstDeclaration(declaration) &&
         declaration.initializer
     ) {
         return staticObject(checker, declaration.initializer, seen);
@@ -376,6 +386,8 @@ function relativeImport(from: string, to: string): string {
     let path = relative(dirname(from), to)
         .split(sep)
         .join('/')
+        .replace(/\.mts$/, '.mjs')
+        .replace(/\.cts$/, '.cjs')
         .replace(/\.tsx?$/, '.js');
     if (!path.startsWith('.')) path = `./${path}`;
     return path;
@@ -419,13 +431,18 @@ export async function generate(
     const rootPath = resolve(cwd, rootFile);
     const rootSource = program.getSourceFile(rootPath);
     if (!rootSource) throw new Error(`Root module source was not found: ${rootPath}`);
-    const rootClass = rootSource.statements.find(
-        (statement): statement is ts.ClassDeclaration =>
-            ts.isClassDeclaration(statement) && statement.name?.text === rootClassName,
-    );
+    // Resolve the root through the module's export symbols, so `export { AppModule }` and `export default class` both work.
+    const exportedClass = (symbol: ts.Symbol): ts.ClassDeclaration | undefined => {
+        const target = (symbol.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(symbol) : symbol;
+        return target.declarations?.find(ts.isClassDeclaration);
+    };
+    const moduleSymbol = checker.getSymbolAtLocation(rootSource);
+    const rootExports = moduleSymbol ? checker.getExportsOfModule(moduleSymbol) : [];
+    const rootExport =
+        rootExports.find((symbol) => symbol.name === rootClassName) ??
+        rootExports.find((symbol) => symbol.name === 'default' && exportedClass(symbol)?.name?.text === rootClassName);
+    const rootClass = rootExport ? exportedClass(rootExport) : undefined;
     if (!rootClass) throw new Error(`Exported root module "${rootClassName}" was not found in ${rootPath}.`);
-    if (!rootClass.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword))
-        throw new Error(`Root module "${rootRef[2]}" must be exported from ${rootPath}.`);
 
     const visited = new Set<ts.ClassDeclaration>();
     const controllers = new Set<ts.ClassDeclaration>();
@@ -484,6 +501,25 @@ export async function generate(
     };
     const visitImport = (owner: ts.ClassDeclaration, item: ts.Expression): void => {
         const expression = unwrapForwardRef(checker, item);
+        const literal = staticObject(checker, expression);
+        if (literal) {
+            // An entry such as { module: DynModule, controllers: [...] } in imports.
+            const moduleProperty = staticModuleProperties(checker, literal, cwd).find(
+                (property) => property.name === 'module',
+            );
+            const moduleClass = moduleProperty ? resolveClass(checker, moduleProperty.value) : undefined;
+            if (!moduleClass) {
+                const source = literal.getSourceFile();
+                const location = `${relative(cwd, source.fileName)}:${source.getLineAndCharacterOfPosition(literal.getStart()).line + 1}`;
+                throw new Error(
+                    `Cannot resolve the module of a dynamic module entry in ${owner.name?.text ?? '<anonymous>'} at ${location}; use { module: ImportedClass, ... } with a statically imported class.`,
+                );
+            }
+            if (isExternalClass(moduleClass)) return;
+            visitModule(moduleClass);
+            visitMetadata(moduleClass, literal);
+            return;
+        }
         if (!ts.isCallExpression(expression)) {
             const target = resolveClass(checker, expression);
             if (!target) {
@@ -678,17 +714,27 @@ export async function generate(
                         `Function-valued RPC results are unsupported: ${controller.name?.text}.${methodName} at ${signature}.`,
                     );
                 }
-                const clientPositions = member.parameters.flatMap((parameter, index) =>
-                    contextPositions.includes(index)
-                        ? []
-                        : [
-                              {
-                                  index,
-                                  name: ts.isIdentifier(parameter.name) ? parameter.name.text : `arg${index}`,
-                                  optional: Boolean(parameter.questionToken || parameter.initializer),
-                              },
-                          ],
+                // Destructured parameters get a generated name; it must not clash with a real parameter name.
+                const parameterNames = new Set(
+                    member.parameters.flatMap((parameter) =>
+                        ts.isIdentifier(parameter.name) ? [parameter.name.text] : [],
+                    ),
                 );
+                const clientPositions = member.parameters.flatMap((parameter, index) => {
+                    if (contextPositions.includes(index)) return [];
+                    let name = ts.isIdentifier(parameter.name) ? parameter.name.text : `arg${index}`;
+                    if (!ts.isIdentifier(parameter.name)) {
+                        while (parameterNames.has(name)) name = `_${name}`;
+                        parameterNames.add(name);
+                    }
+                    return [
+                        {
+                            index,
+                            name,
+                            optional: Boolean(parameter.questionToken || parameter.initializer),
+                        },
+                    ];
+                });
                 const requiredArguments = member.parameters.filter(
                     (parameter, index) =>
                         !contextPositions.includes(index) && !parameter.questionToken && !parameter.initializer,
@@ -726,17 +772,16 @@ export async function generate(
     const outputPath = resolve(cwd, config.output ?? './src/generated/nest-blocks.ts');
     const importEntries = new Map<ts.ClassDeclaration, { alias: string; controllerName: string; path: string }>();
     methods.forEach(({ controller, source }, index) => {
-        if (
-            !controller.name ||
-            !controller.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
-        ) {
+        if (!controller.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)) {
             throw new Error(
-                `RPC controller ${controller.name?.text ?? '<anonymous>'} must be a named export for lazy manifest resolution (${relative(cwd, source.fileName)}:${source.getLineAndCharacterOfPosition(controller.getStart()).line + 1}).`,
+                `RPC controller ${controller.name?.text ?? '<anonymous>'} must be exported for lazy manifest resolution (${relative(cwd, source.fileName)}:${source.getLineAndCharacterOfPosition(controller.getStart()).line + 1}).`,
             );
         }
+        const isDefault = controller.modifiers.some((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword);
         importEntries.set(controller, {
             alias: `RpcController${index}`,
-            controllerName: controller.name.text,
+            // `default as X` imports a default export; the manifest then reads module.default.
+            controllerName: isDefault ? 'default' : (controller.name?.text ?? 'default'),
             path: relativeImport(outputPath, controller.getSourceFile().fileName),
         });
     });

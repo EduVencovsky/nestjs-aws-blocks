@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import ts from 'typescript';
 import { generate } from './generator.js';
@@ -15,8 +15,31 @@ const defaultTsconfig = JSON.stringify({
         emitDecoratorMetadata: true,
         skipLibCheck: true,
     },
-    include: ['src/**/*.ts'],
+    include: ['src/**/*.ts', 'src/**/*.mts'],
 });
+
+const feature =
+    "import { Controller } from '@nestjs/common'; import { RpcMethod } from 'nestjs-aws-blocks'; @Controller() export class FeatureController { @RpcMethod() feature(): string { return 'feature'; } }\n";
+
+/** Writes a small project into a temporary directory and runs the callback with that directory. */
+async function withFixture(files: Record<string, string>, run: (dir: string) => Promise<void>): Promise<void> {
+    const dir = await mkdtemp(join(tmpdir(), 'nestjs-aws-blocks-generator-'));
+    try {
+        await symlink(join(process.cwd(), 'node_modules'), join(dir, 'node_modules'), 'dir');
+        await writeFile(join(dir, 'tsconfig.json'), defaultTsconfig);
+        for (const [file, text] of Object.entries(files)) {
+            await mkdir(dirname(join(dir, file)), { recursive: true });
+            await writeFile(join(dir, file), text);
+        }
+        await run(dir);
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
+}
+
+function generateFixture(dir: string, rootModule = './src/app.module.ts#AppModule') {
+    return generate({ rootModule, tsconfig: './tsconfig.json', output: './src/generated/nest-blocks.ts' }, dir);
+}
 
 describe('RPC manifest generator', () => {
     it('follows circular shared modules, spreads, re-exports, factories, and inherited RPC methods', async () => {
@@ -259,6 +282,105 @@ describe('RPC manifest generator', () => {
         } finally {
             await rm(dir, { recursive: true, force: true });
         }
+    });
+
+    it('finds the root module through an export list and through a default export', async () => {
+        await withFixture(
+            {
+                'src/feature.controller.ts': feature,
+                'src/app.module.ts':
+                    "import { Module } from '@nestjs/common'; import { FeatureController } from './feature.controller.js'; @Module({ controllers: [FeatureController] }) class AppModule {}\nexport { AppModule };\n",
+            },
+            async (dir) => assert.deepEqual((await generateFixture(dir)).methods, ['feature']),
+        );
+        await withFixture(
+            {
+                'src/feature.controller.ts': feature,
+                'src/app.module.ts':
+                    "import { Module } from '@nestjs/common'; import { FeatureController } from './feature.controller.js'; @Module({ controllers: [FeatureController] }) export default class AppModule {}\n",
+            },
+            async (dir) => assert.deepEqual((await generateFixture(dir)).methods, ['feature']),
+        );
+    });
+
+    it('imports default-exported controllers as default imports', async () => {
+        await withFixture(
+            {
+                'src/default.controller.ts':
+                    "import { Controller } from '@nestjs/common'; import { RpcMethod } from 'nestjs-aws-blocks'; @Controller() export default class DefaultController { @RpcMethod() ping(): string { return 'pong'; } }\n",
+                'src/app.module.ts':
+                    "import { Module } from '@nestjs/common'; import DefaultController from './default.controller.js'; @Module({ controllers: [DefaultController] }) export class AppModule {}\n",
+            },
+            async (dir) => {
+                const result = await generateFixture(dir);
+                assert.deepEqual(result.methods, ['ping']);
+                const generated = await readFile(result.output, 'utf8');
+                assert.match(
+                    generated,
+                    /import\("\.\.\/default\.controller\.js"\)\.then\(\(module\) => module\.default\)/,
+                );
+                assert.doesNotMatch(generated, /module\.DefaultController/);
+            },
+        );
+    });
+
+    it('accepts object-literal dynamic modules in imports', async () => {
+        await withFixture(
+            {
+                'src/dyn.controller.ts':
+                    "import { Controller } from '@nestjs/common'; import { RpcMethod } from 'nestjs-aws-blocks'; @Controller() export class DynController { @RpcMethod() dynamicRpc(): string { return 'dyn'; } }\n",
+                'src/dyn.module.ts': "import { Module } from '@nestjs/common'; @Module({}) export class DynModule {}\n",
+                'src/app.module.ts':
+                    "import { Module } from '@nestjs/common'; import { DynController } from './dyn.controller.js'; import { DynModule } from './dyn.module.js'; @Module({ imports: [{ module: DynModule, controllers: [DynController] }] }) export class AppModule {}\n",
+            },
+            async (dir) => assert.deepEqual((await generateFixture(dir)).methods, ['dynamicRpc']),
+        );
+    });
+
+    it('maps .mts and .cts imports to .mjs and .cjs', async () => {
+        await withFixture(
+            {
+                'src/feature.controller.mts':
+                    "import { Controller } from '@nestjs/common'; import { RpcMethod } from 'nestjs-aws-blocks'; @Controller() export class MtsController { @RpcMethod() fromMts(): string { return 'mts'; } }\n",
+                'src/app.module.ts':
+                    "import { Module } from '@nestjs/common'; import { MtsController } from './feature.controller.mjs'; @Module({ controllers: [MtsController] }) export class AppModule {}\n",
+            },
+            async (dir) => {
+                const result = await generateFixture(dir);
+                assert.deepEqual(result.methods, ['fromMts']);
+                assert.match(await readFile(result.output, 'utf8'), /"\.\.\/feature\.controller\.mjs"/);
+            },
+        );
+    });
+
+    it('does not reuse a real parameter name for a destructured parameter', async () => {
+        await withFixture(
+            {
+                'src/clash.controller.ts':
+                    "import { Controller } from '@nestjs/common'; import { RpcMethod } from 'nestjs-aws-blocks'; @Controller() export class ClashController { @RpcMethod() clash({ value }: { value: string }, arg0: string): string { return value + arg0; } }\n",
+                'src/app.module.ts':
+                    "import { Module } from '@nestjs/common'; import { ClashController } from './clash.controller.js'; @Module({ controllers: [ClashController] }) export class AppModule {}\n",
+            },
+            async (dir) => {
+                const generated = await readFile((await generateFixture(dir)).output, 'utf8');
+                assert.match(generated, /"clash": \(_arg0: Parameters<.*>\[0\], arg0: Parameters<.*>\[1\]\)/);
+            },
+        );
+    });
+
+    it('requires const arrays for module metadata, like const objects', async () => {
+        await withFixture(
+            {
+                'src/feature.controller.ts': feature,
+                'src/app.module.ts':
+                    "import { Module } from '@nestjs/common'; import { FeatureController } from './feature.controller.js'; let controllers = [FeatureController]; @Module({ controllers: controllers }) export class AppModule {}\n",
+            },
+            async (dir) =>
+                assert.rejects(
+                    generateFixture(dir),
+                    /Cannot statically analyze controllers in AppModule at src[\\/]app\.module\.ts:1; use a literal array or a const array/,
+                ),
+        );
     });
 
     it('discovers nested modules and writes deterministic typed manifests', async () => {
